@@ -608,6 +608,56 @@ def record_yz_fine(motor, vpp, depth_mm, tx='T6', n=2, lat_span=10, save_raw=Fal
     motor.move(0, n_lat * S, -n_lat * S)                                                 # back to centre
     print('YZ map saved in', folder)
 
+def _z_small_steps(motor, steps, S=STEP_2D):
+    """Move z by `steps` in chunks of S (never one big jump - the z axis loses steps on long moves)."""
+    sign = 1 if steps > 0 else -1
+    for _ in range(abs(int(steps)) // S): motor.move(0, 0, sign * S)
+    rest = abs(int(steps)) % S
+    if rest: motor.move(0, 0, sign * rest)
+
+
+def record_2D_map_fine_z_serp(motor, vpp, current_mm, tx='T6', n=2, start_mm=9.5, stop_mm=50, lat_span=12,
+                              water='', focus_mm=None):
+    """Vertical (depth x z) map, SERPENTINE: even rows sweep z up, odd rows sweep z down, so z only moves one
+    small step at a time. Start CENTRED at current_mm. Same folder/files as record_2D_map_fine_z (overwrites).
+    focus_mm: at the end, go back there and re-centre z to measure leftover drift. Returns the stage depth."""
+    if start_mm < MIN_MM: raise ValueError(f'start_mm closer than MIN_MM = {MIN_MM} mm')
+    folder = os.path.join(tx, f'{vpp:g}Vpp_2Dmap_fine_z'); os.makedirs(folder, exist_ok=True)
+    S = STEP_2D; dx = S / STEPS_PER_MM
+    n_lat = int(round(lat_span / dx)); n_rows = int(round((stop_mm - start_mm) / dx)) + 1
+    depths = start_mm + np.arange(n_rows) * dx; laterals = np.arange(-n_lat, n_lat + 1) * dx
+    amp_map = np.zeros((n_rows, len(laterals), n)); ptp_map = np.zeros_like(amp_map)
+    np.save(os.path.join(folder, f'{tx}_depths.npy'), depths); np.save(os.path.join(folder, f'{tx}_laterals.npy'), laterals)
+    save_params(folder, scan='2D map depth x z (vertical), serpentine', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S,
+                step_mm=dx, step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, start_mm=start_mm,
+                stop_mm=float(depths[-1]), lateral_span_mm=float(laterals[-1]), rows=n_rows, cols=len(laterals),
+                points=amp_map[..., 0].size, water=water)
+    print(f'2D map (depth x z, serpentine): {n_rows} x {len(laterals)} points, step {dx:.3f} mm')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    motor.move(DEPTH_SIGN * int(round((start_mm - current_mm) * STEPS_PER_MM)), 0, 0)   # to the first row
+    _z_small_steps(motor, -n_lat * S)                                                     # axis -> bottom edge
+    t0 = time.time()
+    for i in range(n_rows):
+        if i: motor.move(DEPTH_SIGN * S, 0, 0)                                           # one row away from the face
+        up = (i % 2 == 0)
+        cols = range(len(laterals)) if up else range(len(laterals) - 1, -1, -1)
+        for c, j in enumerate(cols):
+            if c: motor.move(0, 0, S if up else -S)                                      # one small z step
+            for k, (v, t) in enumerate(fire_and_read(n)):
+                amp_map[i, j, k] = a480_of(v, t, t_trig); ptp_map[i, j, k] = np.ptp(v)
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map); np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        eta = (time.time() - t0) / (i + 1) * (n_rows - i - 1) / 60
+        print(f'row {i + 1}/{n_rows}: {depths[i]:.2f} mm, peak {amp_map[i].mean(axis=1).max() * 1e3:.1f} mV, ~{eta:.0f} min left')
+    end_j = len(laterals) - 1 if (n_rows - 1) % 2 == 0 else 0                           # top or bottom edge
+    _z_small_steps(motor, (n_lat - end_j) * S)                                            # back to the axis
+    here = float(depths[-1]); print('2D map (z, serpentine) saved in', folder)
+    if focus_mm is not None:                                                              # drift check
+        motor.move(DEPTH_SIGN * int(round((focus_mm - here) * STEPS_PER_MM)), 0, 0); here = focus_mm
+        dz = centre_line(motor, 2, span=8)
+        print(f'DRIFT CHECK: beam centre is {dz:+.2f} mm from where z thinks the axis is '
+              f'({"fine" if abs(dz) < 0.5 else "still drifting"})')
+    return here
+
 
 
 if __name__ == '__main__':
@@ -658,12 +708,26 @@ if __name__ == '__main__':
     #    record_yz_fine(fm, 3, depth_mm=round(focus, 1), tx='T6', lat_span=10, water=W)
     #finally:
     #    fm.close()
+    #try:
+    #   W = '21.91 C, 2.87 mg/L O2'                   # <- update if you re-measured
+    #    here = 25.0                                    # YZ scan ended centred here (recorded depth)
+    #   find_center_fast(fm, span=12)                  # quick re-check at the focus (~3 min)
+    #    here = record_2D_map_fine_z(fm, 3, current_mm=here, start_mm=9.5, stop_mm=50, lat_span=12,
+    #                                tx='T6', water=W)  # ~3.3 h
+    #    print('ended at', here, 'mm')
+    #finally:
+    #    fm.close()
+
+
+    # run this first thing tomorrow
     try:
-        W = '21.91 C, 2.87 mg/L O2'                   # <- update if you re-measured
-        here = 25.0                                    # YZ scan ended centred here (recorded depth)
-        find_center_fast(fm, span=12)                  # quick re-check at the focus (~3 min)
-        here = record_2D_map_fine_z(fm, 3, current_mm=here, start_mm=9.5, stop_mm=50, lat_span=12,
-                                    tx='T6', water=W)  # ~3.3 h
+        W = '21.91 C, 2.27 mg/L O2'                                    # <- update if re-measured
+        here, focus = 30.76, 25.0                                      # row 56 (recorded) / the focus
+        fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)   # to the focus (toward the face, safe)
+        centre_line(fm, 2, span=25, step_mm=2.0)                       # z is lost: very wide, coarse
+        find_center_fast(fm, span=12)                                  # then y, z, y properly
+        here = record_2D_map_fine_z_serp(fm, 3, current_mm=focus, start_mm=9.5, stop_mm=50, lat_span=12,
+                                         tx='T6', water=W, focus_mm=focus)
         print('ended at', here, 'mm')
     finally:
         fm.close()
