@@ -1,4 +1,57 @@
 r"""
+plot_yz.py - bare plots of the YZ cross-section saved by record_yz_fine()
+Run:  python plot_yz.py T6 3 25          (transducer folder, Vpp, depth label used when recording)
+Saves <tx>_YZ.png in <tx>/<vpp>Vpp_YZ_<depth>mm and prints the peak and -6 dB widths in y and z.
+"""
+import sys, os
+import numpy as np
+import matplotlib.pyplot as plt
+
+tx    = sys.argv[1] if len(sys.argv) > 1 else 'T6'
+vpp   = sys.argv[2] if len(sys.argv) > 2 else '3'
+depth = sys.argv[3] if len(sys.argv) > 3 else '25'
+SENS  = 169.1                                  # hydrophone sensitivity (mV/MPa)
+P_MAX = 0.8                                    # fixed colour/axis scale (MPa) - same as the 2D maps
+CMAP, COL = 'viridis', 'tab:blue'
+
+folder = os.path.join(tx, f'{vpp}Vpp_YZ_{depth}mm')
+amp = np.load(os.path.join(folder, f'{tx}_amp_map.npy'))            # [z, y, shot] in V
+lat = np.load(os.path.join(folder, f'{tx}_laterals.npy'))
+p = amp.mean(axis=2) * 1e3 / SENS                                    # MPa [z, y]
+iz, jy = np.unravel_index(np.argmax(p), p.shape)
+
+
+def width6dB(x, q):
+    q = q / q.max(); i = int(q.argmax()); l = r = i
+    while l > 0 and q[l] >= 0.5: l -= 1
+    while r < len(q) - 1 and q[r] >= 0.5: r += 1
+    xl = np.interp(0.5, [q[l], q[l + 1]], [x[l], x[l + 1]]) if q[l] < 0.5 else np.nan
+    xr = np.interp(0.5, [q[r], q[r - 1]], [x[r], x[r - 1]]) if q[r] < 0.5 else np.nan
+    return xl, xr
+
+
+yl, yr = width6dB(lat, p[iz]); zl, zr = width6dB(lat, p[:, jy])
+print(f'{tx}, {vpp} Vpp, YZ at {depth} mm')
+print(f'  peak {p.max():.3f} MPa ({p.max() / float(vpp):.3f} MPa/Vpp) at y {lat[jy]:+.2f}, z {lat[iz]:+.2f} mm')
+print(f'  -6 dB width  y: {yr - yl:.2f} mm ({yl:+.2f} to {yr:+.2f})   z: {zr - zl:.2f} mm ({zl:+.2f} to {zr:+.2f})')
+
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.6), gridspec_kw={'width_ratios': [1.3, 1, 1]})
+im = ax[0].imshow(p, origin='lower', extent=[lat[0], lat[-1], lat[0], lat[-1]], aspect='equal', cmap=CMAP,
+                  vmin=0, vmax=P_MAX, interpolation='bilinear')
+plt.colorbar(im, ax=ax[0], label='pressure amplitude (MPa)', fraction=0.046)
+ax[0].set_xlabel('y (mm)'); ax[0].set_ylabel('z (mm)'); ax[0].set_title(f'{tx} cross-section at {depth} mm, {vpp} Vpp')
+for a, x, q, lab in ((ax[1], lat, p[iz], 'y'), (ax[2], lat, p[:, jy], 'z')):
+    a.plot(x, q, color=COL, lw=1.2); a.set_ylim(0, P_MAX); a.grid(alpha=.3)
+    a.set_xlabel(f'{lab} (mm)'); a.set_ylabel('pressure amplitude (MPa)'); a.set_title(f'{lab} profile through peak')
+plt.tight_layout()
+out = os.path.join(folder, f'{tx}_YZ.png'); plt.savefig(out, dpi=200); print('saved', out)
+plt.show()
+
+
+
+
+
+"""
 plot_2Dmap_fine.py - plots the depth x y map saved by record_2D_map_fine()
 Run:  python plot_2Dmap_fine.py T6 3            (transducer folder, Vpp)   -> depths as recorded
       python plot_2Dmap_fine.py T6 3 8.5        -> true depth = recorded depth - 8.5 mm
@@ -6,6 +59,7 @@ Run:  python plot_2Dmap_fine.py T6 3            (transducer folder, Vpp)   -> de
       python plot_2Dmap_fine.py T6 3 auto 17.5  -> also force the lateral profile depth (mm, after offset)
 Reads <tx>/<vpp>Vpp_2Dmap_fine/{<tx>_amp_map, <tx>_depths, <tx>_laterals}.npy + params.json
 Saves <tx>_2Dmap_fine.png in that folder and prints focus depth, peak pressure, -6 dB length and width.
+"""
 """
 import sys, os, json
 import numpy as np
@@ -36,7 +90,6 @@ def smooth(a, k=5):
 
 
 def minus6dB(x, q):
-    """left/right half-max crossings around the peak (linear interpolation); nan if it runs off the scan."""
     q = q / q.max(); i = int(q.argmax()); l = r = i
     while l > 0 and q[l] >= 0.5: l -= 1
     while r < len(q) - 1 and q[r] >= 0.5: r += 1
@@ -104,7 +157,7 @@ ax[2].set_title(f'lateral at {z[i0]:.1f} mm')
 plt.tight_layout()
 out = os.path.join(folder, f'{tx}_2Dmap_fine.png'); plt.savefig(out, dpi=200); print('saved', out)
 plt.show()
-
+"""
 
 
 

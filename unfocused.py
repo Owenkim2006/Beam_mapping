@@ -636,17 +636,37 @@ if __name__ == '__main__':
     #fm.close()
     #record_axial_line(fm, 3, current_mm=60, start_mm=1, tx='T6', recentre_from=os.path.join('T6', '3Vpp_1Dlines'), water='20.97 C, 1.75 mg/L O2')
 
-    here, focus = 50.0, 22.9
-    W = '21.91 C, 2.27 mg/L O2'
-    fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)
-    find_center_fast(fm, span=12)
-    here = record_2D_map_fine_z(fm, 3, current_mm=focus, start_mm=9.5, stop_mm=50, lat_span=12,
-                                    tx='T6', water=W)
+    #here, focus = 50.0, 22.9
+    #W = '21.91 C, 2.27 mg/L O2'
+    #fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)
+    #find_center_fast(fm, span=12)
+    #here = record_2D_map_fine_z(fm, 3, current_mm=focus, start_mm=9.5, stop_mm=50, lat_span=12,
+    #                                tx='T6', water=W)
     #fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)
     #find_center_fast(fm, span=12)
     #record_yz_fine(fm, 3, depth_mm=focus, tx='T6', lat_span=10, water=W)
-    
-    fm.close()
+    #try:
+    #    W = '21.91 C, 2.27 mg/L O2'
+    #    here = 17.62                                                          # where the z map stopped (recorded depth)
+    #    fm.move(DEPTH_SIGN * int(round((22.9 - here) * STEPS_PER_MM)), 0, 0)   # +5.3 mm, AWAY from the face
+    #    centre_line(fm, 2, span=15)                                           # z first - it stopped mid-sweep (up to 12 mm off)
+    #    find_center_fast(fm, span=12)                                         # then y, z, y at ~the focus
+    #    fm.move(DEPTH_SIGN * int(round((18 - 22.9) * STEPS_PER_MM)), 0, 0)     # back to 18 mm to start the search
+    #    focus = find_focus(fm, current_mm=18, stop_mm=30)                     # 18 -> 30 mm, parks on the axial max
+    #    find_center_fast(fm, span=12)                                         # re-centre exactly at the focus
+    #    print('focus (recorded depth):', focus, 'mm')
+    #    record_yz_fine(fm, 3, depth_mm=round(focus, 1), tx='T6', lat_span=10, water=W)
+    #finally:
+    #    fm.close()
+    try:
+        W = '21.91 C, 2.87 mg/L O2'                   # <- update if you re-measured
+        here = 25.0                                    # YZ scan ended centred here (recorded depth)
+        find_center_fast(fm, span=12)                  # quick re-check at the focus (~3 min)
+        here = record_2D_map_fine_z(fm, 3, current_mm=here, start_mm=9.5, stop_mm=50, lat_span=12,
+                                    tx='T6', water=W)  # ~3.3 h
+        print('ended at', here, 'mm')
+    finally:
+        fm.close()
 
 
 
