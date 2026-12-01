@@ -1,0 +1,24 @@
+{
+  "date": "2026-11-30T12:29:32",
+  "f0_Hz": 480000.0,
+  "c_m_per_s": 1487,
+  "wavelength_mm": 3.0979,
+  "nyquist_step_mm": 0.7745,
+  "steps_per_mm": 194,
+  "scan": "axial line",
+  "tx": "T6",
+  "vpp": 3,
+  "shots_per_point": 2,
+  "step_steps": 19,
+  "step_mm": 0.0979381443298969,
+  "step_over_lambda": 0.0316141958832216,
+  "x_nyquist": 7.907839912280703,
+  "axial_start_mm": 1,
+  "axial_stop_mm": 60,
+  "lateral_offset_mm": {
+    "y": 1.6649484536082475,
+    "z": -1.077319587628866
+  },
+  "points": 603,
+  "water": "20.97 C, 1.75 mg/L O2"
+}

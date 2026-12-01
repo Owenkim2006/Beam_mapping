@@ -153,9 +153,31 @@ def locate_focus(guess, motor_object, hifu_object, iterations=3) -> (int, int, i
     return (max_x, max_y, max_z)
 
 
+
+
 if __name__ == '__main__':
     motor = Motor(com_port='COM8', baudrate=9600, step_size=1, speed=1)
     hifu_pulse = SerialArduino(com_port='COM7', baudrate=9600, timeout=1)
 
     locate_focus((6000, 7250, 20600), motor, hifu_pulse)
     protocol_002(motor, hifu_pulse)
+
+
+
+
+"""
+from xyz_positioner import Motor
+
+motor = Motor(com_port='COM3', baudrate=9600, step_size=1, speed=1)
+motor.move(0, 1000, 0)
+
+
+from SerialArduino import SerialArduino
+hifu_pulse = SerialArduino(com_port='COM4', baudrate=9600, timeout=1)
+hifu_pulse.send_command(b'1')
+
+
+
+
+
+"""

@@ -1,146 +1,266 @@
-# burst_test.py - Option B check: Arduino pulse -> 33210A Ext Trig fires ONE burst, scope records it.
-# The scope's settings are saved at the start and RESTORED at the end (even on error).
-# Wiring:  Arduino out -> BNC T -> scope CH2  and  33210A rear Ext Trig
-#          33210A front Output -> scope CH1 (no amp for this test)
-# 33210A:  Sine 480 kHz, ~1 Vpp, Burst N Cycle = 20, Trigger Source = Ext, Slope = Pos, Output ON
-import time, serial, pyvisa
+r"""
+plot_2Dmap_fine.py - plots the depth x y map saved by record_2D_map_fine()
+Run:  python plot_2Dmap_fine.py T6 3            (transducer folder, Vpp)   -> depths as recorded
+      python plot_2Dmap_fine.py T6 3 8.5        -> true depth = recorded depth - 8.5 mm
+      python plot_2Dmap_fine.py T6 3 auto       -> offset fitted to the axial line (T6/3Vpp_axial_1-60mm)
+      python plot_2Dmap_fine.py T6 3 auto 17.5  -> also force the lateral profile depth (mm, after offset)
+Reads <tx>/<vpp>Vpp_2Dmap_fine/{<tx>_amp_map, <tx>_depths, <tx>_laterals}.npy + params.json
+Saves <tx>_2Dmap_fine.png in that folder and prints focus depth, peak pressure, -6 dB length and width.
+"""
+import sys, os, json
 import numpy as np
 import matplotlib.pyplot as plt
 
-SCOPE_IP = '172.16.43.168'
-ARDUINO  = 'COM5'
-N_SHOTS  = 3          # repeat to check it's consistent
+tx   = sys.argv[1] if len(sys.argv) > 1 else 'T6'
+vpp  = sys.argv[2] if len(sys.argv) > 2 else '3'
+OFF  = sys.argv[3] if len(sys.argv) > 3 else '0'
+LAT_MM = float(sys.argv[4]) if len(sys.argv) > 4 else None    # lateral profile depth; None = auto (focus)
+SENS = 169.1                                   # hydrophone sensitivity (mV/MPa)
+P_MAX = 0.8                                    # fixed colour scale (MPa) - keep the same for every map
+AX_FOLDER = os.path.join(tx, f'{vpp}Vpp_axial_1-60mm')   # reference axial line for OFF = auto
+CMAP = 'viridis'
+COL = 'tab:blue'
 
-rm = pyvisa.ResourceManager('@py')
-s = rm.open_resource(f'TCPIP0::{SCOPE_IP}::inst0::INSTR')
-s.timeout = 10000
-print('Scope:', s.query('*IDN?').strip())
+folder = os.path.join(tx, f'{vpp}Vpp_2Dmap_fine')
+P = json.load(open(os.path.join(folder, 'params.json')))
+amp = np.load(os.path.join(folder, f'{tx}_amp_map.npy'))            # [depth, lateral, shot] in V
+z = np.load(os.path.join(folder, f'{tx}_depths.npy'))
+y = np.load(os.path.join(folder, f'{tx}_laterals.npy'))
+done = amp.reshape(len(z), -1).any(axis=1)                          # drop rows not recorded (stopped early)
+amp, z = amp[done], z[done]
+p = amp.mean(axis=2) * 1e3 / SENS                                    # MPa, mean of shots  [depth, lateral]
 
-# --- save the scope's current front-panel setup so we can put it back exactly at the end ---
-s.write('HEAD ON')                       # SET? must return a re-loadable string
-saved_setup = s.query('SET?').strip()
-s.write('HEAD OFF')                      # plain numeric replies for the queries below
 
-def restore_scope():
-    s.write('HEAD ON'); s.write(saved_setup); s.write('HEAD OFF')
-    s.write('ACQ:STATE RUN')
-    print('Scope settings restored to how they were before the test.')
+def smooth(a, k=5):
+    return np.convolve(a, np.ones(k) / k, 'same')
 
-# --- scope setup: trigger on the Arduino pulse (CH2), window 0..~180 us ---
-s.write('SEL:CH1 ON'); s.write('SEL:CH2 ON')
-s.write('CH2:SCA 2'); s.write('CH2:POS -3')   # 2 V/div so the 5 V Arduino step isn't clipped
-s.write('TRIG:A:EDGE:SOU CH2'); s.write('TRIG:A:EDGE:SLO RIS'); s.write('TRIG:A:LEV:CH2 1.5')
-s.write('TRIG:A:MOD NORM')
-s.write('HOR:SCA 20E-6')        # 20 us/div
-s.write('HOR:POS 10')           # trigger at 10 % from the left
-s.write('HOR:RECO 10000')       # 10k points -> 20 ns/sample
-s.write('DAT:ENC RIB'); s.write('WFMO:BYT_N 2'); s.write('DAT:STAR 1'); s.write('DAT:STOP 10000')
 
-def read_ch(ch):
-    s.write(f'DAT:SOU {ch}')
-    raw = s.query_binary_values('CURV?', datatype='h', is_big_endian=True, container=np.array)
-    ymu, yof, yze = (float(s.query(q)) for q in ('WFMO:YMU?', 'WFMO:YOF?', 'WFMO:YZE?'))
-    xin, xze = float(s.query('WFMO:XINCR?')), float(s.query('WFMO:XZE?'))
-    return (raw - yof) * ymu + yze, xze + np.arange(raw.size) * xin
+def minus6dB(x, q):
+    """left/right half-max crossings around the peak (linear interpolation); nan if it runs off the scan."""
+    q = q / q.max(); i = int(q.argmax()); l = r = i
+    while l > 0 and q[l] >= 0.5: l -= 1
+    while r < len(q) - 1 and q[r] >= 0.5: r += 1
+    xl = np.interp(0.5, [q[l], q[l + 1]], [x[l], x[l + 1]]) if q[l] < 0.5 else np.nan
+    xr = np.interp(0.5, [q[r], q[r - 1]], [x[r], x[r - 1]]) if q[r] < 0.5 else np.nan
+    return xl, xr
 
-ard = serial.Serial(ARDUINO, 9600, timeout=1)
-time.sleep(2.5); ard.reset_input_buffer()     # Arduino resets on connect
 
-results = []
-try:
-  for k in range(N_SHOTS):
-    s.write('ACQ:STOPA SEQ'); s.write('ACQ:STATE RUN'); time.sleep(0.5)
-    if s.query('ACQ:STATE?').strip() != '1':
-        print(f'shot {k+1}: scope triggered BEFORE the command - something else is on CH2'); break
-    t0 = time.time(); ard.write(b'1')
-    while time.time() - t0 < 5 and s.query('ACQ:STATE?').strip() == '1':
-        time.sleep(0.05)
-    if s.query('ACQ:STATE?').strip() == '1':
-        print(f'shot {k+1}: NO trigger within 5 s - check Arduino -> CH2 cable / level'); break
-    lat = time.time() - t0
-    v1, t = read_ch('CH1'); v2, _ = read_ch('CH2')
+# on-axis profile = column of the overall peak, averaged with its neighbours
+j0 = int(np.argmax(p[len(z) // 3:].mean(axis=0)))                  # beam axis from the far half (robust)
+axis_p = p[:, max(j0 - 1, 0):j0 + 2].mean(axis=1)
 
-    # analyse the burst on CH1
-    a = np.abs(v1 - np.median(v1)); thr = 0.2 * a.max()
-    on = np.where(a > thr)[0]
-    if a.max() < max(0.1, 5 * np.std(v1[: len(v1) // 20])) or on.size == 0:   # need > 0.1 V to count
-        print(f'shot {k+1}: trigger OK ({lat:.2f} s) but NO BURST on CH1 - '
-              'check Ext Trig cable (rear), Trigger Source = Ext, Slope, Output ON')
-        results.append(None); continue
-    t_start, t_end = t[on[0]], t[on[-1]]
-    seg = v1[on[0]:on[-1]] - v1[on[0]:on[-1]].mean()
-    f = np.fft.rfftfreq(seg.size, t[1] - t[0]); F = np.abs(np.fft.rfft(seg))
-    f_pk = f[np.argmax(F[1:]) + 1]
-    res = dict(lat=lat, start_us=t_start*1e6, dur_us=(t_end-t_start)*1e6,
-               cycles=(t_end-t_start)*f_pk, f_kHz=f_pk/1e3, vpp=v1.max()-v1.min())
-    results.append(res)
-    print(f"shot {k+1}: trigger {lat:.2f} s after command | burst starts {res['start_us']:.2f} us "
-          f"after trigger | {res['dur_us']:.1f} us long (~{res['cycles']:.0f} cycles) | "
-          f"{res['f_kHz']:.1f} kHz | {res['vpp']:.2f} Vpp")
+# ---- depth offset ----
+ref = None
+if os.path.exists(os.path.join(AX_FOLDER, 'axial_line.npz')):
+    d = np.load(os.path.join(AX_FOLDER, 'axial_line.npz'))
+    ref = (d['pos_mm'], d['amp'].mean(axis=1) * 1e3 / SENS)
+if OFF == 'auto':
+    if ref is None: raise SystemExit(f'no axial line in {AX_FOLDER} - give the offset in mm instead')
+    shifts = np.arange(-15, 15.01, 0.1); err = []
+    for s in shifts:
+        zz = z - s; m = (zz > 10) & (zz >= ref[0].min()) & (zz <= ref[0].max())
+        err.append(np.mean((axis_p[m] - np.interp(zz[m], *ref)) ** 2) if m.sum() > 20 else np.inf)
+    off = float(shifts[int(np.argmin(err))])
+    print(f'fitted depth offset: {off:+.1f} mm (true depth = recorded - offset)')
+else:
+    off = float(OFF)
+z = z - off
 
-finally:
-    ard.close()
-    restore_scope()        # always put the scope back, even if the script crashes
+# ---- focus and -6 dB sizes ----
+N = 7.5 ** 2 / P['wavelength_mm']                                    # natural focus a^2/lambda (18.2 mm)
+FOCUS_WIN = (15, 30)                                                # look for the natural focus only in this range (mm)
+far = (z >= FOCUS_WIN[0]) & (z <= FOCUS_WIN[1])
+if not far.any(): raise SystemExit(f'no rows between {FOCUS_WIN} mm - check the depth offset')
+i0 = np.where(far)[0][np.argmax(smooth(axis_p)[far])]
+if LAT_MM is not None: i0 = int(np.argmin(np.abs(z - LAT_MM)))
+zl, zr = minus6dB(z[z > 0.5 * N], smooth(axis_p)[z > 0.5 * N])
+yl, yr = minus6dB(y, p[i0])
+pk = p.max(); ipk, jpk = np.unravel_index(np.argmax(p), p.shape)
 
-ok = [r for r in results if r]
-if len(ok) == N_SHOTS:
-    st = np.array([r['start_us'] for r in ok])
-    print(f'\nPASS: {N_SHOTS}/{N_SHOTS} single bursts. Generator delay after trigger = '
-          f'{st.mean():.2f} +/- {st.std():.2f} us (this is part of the ToF offset).')
-    print('Expect ~42 us / ~20 cycles / ~480 kHz.')
+print(f'{tx}, {vpp} Vpp, depth offset {off:+.1f} mm, {len(z)} rows x {len(y)} cols')
+print(f'  natural focus (max 15-30 mm): {z[i0]:.2f} mm, {axis_p[i0]:.3f} MPa ({axis_p[i0] / float(vpp):.3f} MPa/Vpp), axis at y = {y[j0]:+.2f} mm')
+print(f'  axial -6 dB: {zl:.1f} to {zr:.1f} mm' + ('  (runs past scan end)' if np.isnan(zr) else f'  -> length {zr - zl:.1f} mm'))
+print(f'  lateral -6 dB at focus: {yr - yl:.2f} mm ({yl:+.2f} to {yr:+.2f})')
+print(f'  map maximum: {pk:.3f} MPa at {z[ipk]:.1f} mm, y {y[jpk]:+.2f} mm')
 
-if 'v1' in dir():
-    fig, ax = plt.subplots(2, 1, sharex=True, figsize=(9, 5))
-    ax[0].plot(t*1e6, v2); ax[0].set_ylabel('CH2 Arduino (V)')
-    ax[1].plot(t*1e6, v1); ax[1].set_ylabel('CH1 generator (V)'); ax[1].set_xlabel('time after trigger (us)')
-    plt.tight_layout(); plt.show()
+# ---- plot (bare) ----
+fig, ax = plt.subplots(1, 3, figsize=(16, 4.6), gridspec_kw={'width_ratios': [2.2, 1.4, 1]})
+im = ax[0].imshow(p.T, origin='lower', extent=[z[0], z[-1], y[0], y[-1]], aspect='equal', cmap=CMAP,
+                  vmin=0, vmax=P_MAX, interpolation='bilinear')
+plt.colorbar(im, ax=ax[0], label='pressure amplitude (MPa)', fraction=0.025)
+ax[0].set_xlabel('axial distance from face (mm)'); ax[0].set_ylabel('y (mm)')
+ax[0].set_title(f'{tx} pressure field, {vpp} Vpp')
+
+ax[1].plot(z, axis_p, color=COL, lw=1.2)
+ax[1].set_xlim(0, max(z[-1], 50)); ax[1].set_ylim(0, P_MAX)
+ax[1].set_xlabel('axial distance from face (mm)'); ax[1].set_ylabel('pressure amplitude (MPa)')
+ax[1].set_title('on-axis profile'); ax[1].grid(alpha=.3)
+
+ax[2].plot(y, p[i0], color=COL, lw=1.2)
+ax[2].set_ylim(0, P_MAX); ax[2].grid(alpha=.3)
+ax[2].set_xlabel('y (mm)'); ax[2].set_ylabel('pressure amplitude (MPa)')
+ax[2].set_title(f'lateral at {z[i0]:.1f} mm')
+
+plt.tight_layout()
+out = os.path.join(folder, f'{tx}_2Dmap_fine.png'); plt.savefig(out, dpi=200); print('saved', out)
+plt.show()
+
 
 
 
 """
-# motor_test.py - step-by-step check of the 3-axis stage using the repo's own Motor class (no repo edits).
-# Run from the Beam_mapping folder.  Ctrl+C at any time to stop.
-# BEFORE RUNNING: hydrophone fibre either not mounted or well away from the transducer.
-import time
-from xyz_positioner import Motor
+plot_1D_lines.py - textbook-style plots of the 1D hydrophone lines saved by record_1D_lines()
+Run:  python plot_1D_lines.py T6 3            (transducer folder, Vpp used)
+Reads <tx>/<vpp>Vpp_1Dlines/{axial_line, y_line, z_line}.npz + params.json
+Saves <tx>_1D_profiles.png in that folder and prints focus depth, peak pressure, -6 dB widths.
+"""
+"""
+import sys, os, json
+import numpy as np
+import matplotlib.pyplot as plt
 
-PORT = input('Motor Arduino COM port (e.g. COM6): ').strip()
-STEPS = 2000          # test move size (steps). Small on purpose.
+tx   = sys.argv[1] if len(sys.argv) > 1 else 'T6'
+vpp  = sys.argv[2] if len(sys.argv) > 2 else '3'
+SENS = 169.1                                   # hydrophone sensitivity (mV/MPa)
+A_MM = 7.5                                     # element radius (mm)
+COL  = 'tab:blue'
 
-m = Motor(com_port=PORT, baudrate=9600, step_size=1, speed=1)
+folder = os.path.join(tx, f'{vpp}Vpp_1Dlines')
+ax_folder = os.path.join(tx, sys.argv[3]) if len(sys.argv) > 3 else folder   # axial line from a separate run (optional)
+P = json.load(open(os.path.join(folder, 'params.json')))
+lam = P['wavelength_mm']; N = A_MM ** 2 / lam   # natural focus (near-field length) a^2/lambda
 
-def timed(label, fn, *a):
-    print(f'  {label} ...', end='', flush=True)
-    t0 = time.time(); fn(*a); dt = time.time() - t0
-    print(f' done in {dt:.1f} s')
-    return dt
 
-# 1) homing ------------------------------------------------------------------------
-print('\nSTEP 1 - HOMING. Each axis drives to its limit switch, one at a time (x, then y, then z).')
-print('Watch the stage. If anything is about to hit something, press Ctrl+C.')
-input('Press Enter to home...')
-timed('homing all axes', m.home)
-print('Note for each axis which END it homed to (e.g. "x: left side", "z: far from transducer").')
+def load(name, fld=None):
+    d = np.load(os.path.join(fld or folder, f'{name}.npz'))
+    p = d['amp'].mean(axis=1) * 1e3 / SENS      # A480 (V) -> pressure amplitude (MPa), mean of shots
+    s = d['amp'].std(axis=1) * 1e3 / SENS
+    return d['pos_mm'], p, s
 
-# 2) one small move per axis -------------------------------------------------------
-print(f'\nSTEP 2 - DIRECTION + SCALE. Each axis moves +{STEPS} steps, you measure, then it moves back.')
-results = {}
-for i, ax in enumerate('xyz'):
-    input(f'\n[{ax}] Zero your calipers/ruler on the {ax} carriage, then press Enter to move +{STEPS} steps...')
-    d = [0, 0, 0]; d[i] = STEPS
-    dt = timed(f'{ax} +{STEPS} steps', m.move, *d)
-    direction = input(f'  Which way did {ax} move? (e.g. "toward transducer", "left", "up"): ').strip()
-    mm = float(input(f'  Distance moved on {ax} in mm: '))
-    results[ax] = dict(direction=direction, mm=mm, steps_per_mm=STEPS / mm, s_per_step=dt / STEPS)
-    d[i] = -STEPS
-    timed(f'{ax} back {STEPS} steps', m.move, *d)
 
-# 3) summary -----------------------------------------------------------------------
-print('\n================ SUMMARY (write this down) ================')
-for ax, r in results.items():
-    print(f"{ax}: +steps moves '{r['direction']}' | {r['steps_per_mm']:.1f} steps/mm "
-          f"| {r['s_per_step']*1000:.2f} ms/step incl. overhead")
-print('Repo values to compare: 200 steps/mm (xyz_positioner), 275 (notebook), 3200 (move() docstring).')
-print('Position tracked by Motor:', m.location(), '(should be [0, 0, 0] after the returns)')
+def minus6dB(x, p):
+    q = p / p.max(); i = int(q.argmax()); l = r = i
+    while l > 0 and q[l] >= 0.5: l -= 1
+    while r < len(q) - 1 and q[r] >= 0.5: r += 1
+    xl = np.interp(0.5, [q[l], q[l + 1]], [x[l], x[l + 1]]) if q[l] < 0.5 else np.nan
+    xr = np.interp(0.5, [q[r], q[r - 1]], [x[r], x[r - 1]]) if q[r] < 0.5 else np.nan
+    return xl, xr
+
+
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.3), gridspec_kw={'width_ratios': [2, 1, 1]})
+
+# ---- axial ----
+if os.path.exists(os.path.join(ax_folder, 'axial_line.npz')):
+    z, p, s = load('axial_line', ax_folder)
+    far = z > 0.5 * N                                       # ignore near-field fringes for the focus
+    i = int(np.argmax(p))                                   # true maximum (may be in the near field)
+    zz = np.linspace(z.min(), z.max(), 2000)                # ideal piston on axis, scaled to the measured peak
+    th = np.abs(np.sin(np.pi / lam * (np.sqrt(zz ** 2 + A_MM ** 2) - zz)))
+    th *= p[i] / th[zz > 0.5 * N].max()
+    ax[0].plot(zz, th, color='0.6', lw=1, ls='--', label='ideal piston (scaled)')
+    ax[0].fill_between(z, p - s, p + s, color=COL, alpha=0.2, lw=0)
+    ax[0].plot(z, p, color=COL, lw=1.2, label='measured')
+    ax[0].set_ylim(0, p.max() * 1.15)
+    ax[0].axvline(N, color='k', lw=0.7, ls=':'); ax[0].text(N + 0.5, p.max() * 0.08, f'N = a²/λ = {N:.1f} mm', fontsize=8)
+    ax[0].plot(z[i], p[i], 'v', color='k')
+    ax[0].annotate(f'max {z[i]:.1f} mm, {p[i]:.3f} MPa', (z[i], p[i]), xytext=(15, 12), textcoords='offset points',
+                   fontsize=8, arrowprops=dict(arrowstyle='-', lw=0.6))
+    zl, zr = minus6dB(z[far], p[far])
+    ax[0].set_xlabel('axial distance from face (mm)'); ax[0].set_ylabel('pressure amplitude (MPa)')
+    ax[0].set_title(f'{tx} on-axis pressure, {vpp} Vpp'); ax[0].legend(fontsize=8); ax[0].grid(alpha=.3)
+    ax[0].set_xlim(0, z.max())
+    print(f'{tx}, {vpp} Vpp')
+    print(f'  last axial maximum: {z[i]:.2f} mm (theory N = {N:.1f} mm), {p[i]:.3f} MPa ({p[i] / float(vpp):.3f} MPa/Vpp)')
+    print(f'  axial -6 dB beyond N/2: {zl:.1f} to {zr:.1f} mm' + ('  (extends past scan end)' if np.isnan(zr) else ''))
+
+# ---- lateral ----
+for k, name in ((1, 'y_line'), (2, 'z_line')):
+    if not os.path.exists(os.path.join(folder, f'{name}.npz')): continue
+    x, p, s = load(name)
+    xl, xr = minus6dB(x, p)
+    ax[k].fill_between(x, p - s, p + s, color=COL, alpha=0.2, lw=0)
+    ax[k].plot(x, p, color=COL, lw=1.2)
+    ax[k].axhline(p.max() / 2, color='r', ls='--', lw=0.8, label='-6 dB')
+    ax[k].axvspan(xl, xr, color=COL, alpha=0.08)
+    ax[k].set_xlabel(f'{name[0]} (mm)'); ax[k].set_ylabel('pressure amplitude (MPa)'); ax[k].grid(alpha=.3)
+    ax[k].set_title(f'{name[0]} profile at {P["lateral_depth_mm"]:.1f} mm\n-6 dB width {xr - xl:.2f} mm')
+    ax[k].set_ylim(0, None); ax[k].legend(fontsize=8)
+    print(f'  {name[0]}: -6 dB width {xr - xl:.2f} mm ({xl:+.2f} to {xr:+.2f}), centre {(xl + xr) / 2:+.2f} mm, peak {p.max():.3f} MPa')
+
+plt.tight_layout()
+out = os.path.join(folder, f'{tx}_1D_profiles.png'); plt.savefig(out, dpi=200); print('saved', out)
+plt.show()
+
+"""
+
+
+
+
+
+
+## before
+"""
+plot_slice.py - plot a YZ cross-section saved by record_cross_section() in calibrated pressure (MPa)
+Run:  python plot_slice.py T4_crosssection 5 18
+      (transducer folder, Vpp used, depth of the slice in mm - only for the title)
+Saves <tx>_YZslice.png in the slice folder and prints peak, -6 dB widths in y and z, and -6 dB area.
+"""
+
+"""
+import sys, os
+import numpy as np
+import matplotlib.pyplot as plt
+
+tx    = sys.argv[1] if len(sys.argv) > 1 else 'T4_crosssection'
+vpp   = sys.argv[2] if len(sys.argv) > 2 else '5'
+depth = sys.argv[3] if len(sys.argv) > 3 else '18'
+SENS  = 169.1                                                 # hydrophone sensitivity (mV/MPa)
+
+folder = os.path.join(tx, f'{vpp}Vpp_YZslice')
+A = np.load(os.path.join(folder, f'{tx}_amp_map.npy'))       # A480 (V), rows = z, cols = y
+if A.ndim == 3: A = A.mean(axis=2)                           # average the shots
+P = A * 1e3 / SENS                                            # pressure amplitude (MPa)
+ys = np.arange(-13, 14) * 150 / 194                           # same grid as the scan
+zs = np.arange(-13, 14) * 150 / 194
+
+
+def minus6dB(pos, prof):
+    p = prof / prof.max(); i = int(p.argmax()); l = r = i
+    while l > 0 and p[l] >= 0.5: l -= 1
+    while r < len(p) - 1 and p[r] >= 0.5: r += 1
+    left = np.interp(0.5, [p[l], p[l + 1]], [pos[l], pos[l + 1]]) if p[l] < 0.5 else pos[0]
+    right = np.interp(0.5, [p[r], p[r - 1]], [pos[r], pos[r - 1]]) if p[r] < 0.5 else pos[-1]
+    return left, right
+
+
+iz, iy = np.unravel_index(P.argmax(), P.shape)                # peak
+yl, yr = minus6dB(ys, P[iz])                                  # -6 dB along y through the peak
+zl, zr = minus6dB(zs, P[:, iy])                               # -6 dB along z through the peak
+dx = ys[1] - ys[0]
+area = (P >= P.max() / 2).sum() * dx**2                       # -6 dB area (mm^2)
+
+print(f'{tx}, {vpp} Vpp, depth ~{depth} mm')
+print(f'  peak {P[iz, iy]:.3f} MPa  ({P[iz, iy]/float(vpp):.3f} MPa/Vpp) at y {ys[iy]:+.2f}, z {zs[iz]:+.2f} mm')
+print(f'  -6 dB width  y: {yr - yl:.2f} mm   z: {zr - zl:.2f} mm')
+print(f'  -6 dB area: {area:.1f} mm^2  (equivalent diameter {2*np.sqrt(area/np.pi):.2f} mm)')
+
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.5), gridspec_kw={'width_ratios': [1.3, 1, 1]})
+im = ax[0].imshow(P, extent=[ys[0], ys[-1], zs[0], zs[-1]], origin='lower', cmap='jet', vmin=0)
+fig.colorbar(im, ax=ax[0], label='pressure amplitude (MPa)')
+ax[0].plot(ys[iy], zs[iz], 'w+', ms=12)
+ax[0].set_xlabel('y (mm)'); ax[0].set_ylabel('z (mm)'); ax[0].set_aspect('equal')
+ax[0].set_title(f'{tx} cross-section, ~{depth} mm, {vpp} Vpp')
+
+ax[1].plot(ys, P[iz], 'o-', ms=3); ax[1].axhline(P.max() / 2, color='r', ls='--', label='-6 dB')
+ax[1].set_xlabel('y (mm)'); ax[1].set_ylabel('MPa'); ax[1].set_title(f'y profile')
+ax[1].legend(); ax[1].grid(alpha=.3)
+
+ax[2].plot(zs, P[:, iy], 'o-', ms=3); ax[2].axhline(P.max() / 2, color='r', ls='--', label='-6 dB')
+ax[2].set_xlabel('z (mm)'); ax[2].set_ylabel('MPa'); ax[2].set_title(f'z profile')
+ax[2].legend(); ax[2].grid(alpha=.3)
+
+plt.tight_layout()
+out = os.path.join(folder, f'{tx}_YZslice.png'); plt.savefig(out, dpi=150); print('saved', out)
+plt.show()
 
 """

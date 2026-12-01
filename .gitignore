@@ -1,2 +1,7 @@
 /Sims/data/
 /Data/
+
+__pycache__/
+*.pyc
+raw/
+.vscode/

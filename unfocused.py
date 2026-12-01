@@ -1,494 +1,657 @@
-"""
-hydro_run.py - hydrophone measurements for the FUS transducers (power sweep + T5 field map).
-Put this file in the Beam_mapping folder. It uses the repo's Motor class unchanged; it does NOT
-modify any repo file. The scope's settings are saved at the start and restored at the end.
+import numpy as np, time, serial
+from TekronixMDO4000 import take_mesurment
+import os
+import pyvisa                                                     
 
-Modes
-  python hydro_run.py jog   --tx T5   interactive: move the hydrophone, fire, check signal, calibrate
-  python hydro_run.py power --tx T5   centre at ~18 mm, find the last axial max, sweep 1-5 Vpp
-  python hydro_run.py field --tx T5   axial line + lateral lines (+ optional 2-D plane)
+from xyz_positioner import Motor
 
-Before the first run: fill in the CONFIG block (axes, direction, steps/mm, scope IP, sensitivity)
-and set CONFIG_CHECKED = True.
+#document this - go through and make the edits for a 2D map
 
-Hardware (as tested 16-17 Nov 2026):
-  Arduino (trigger, COM5) -> BNC T -> scope CH2 + 33210A rear Ext Trig
-  33210A: sine 480 kHz, Burst N Cycle 20, Trigger Source Ext, Slope Pos, Output ON
-  33210A Output -> amp -> matching box -> transducer
-  FOHS Signal out -> scope CH1 (script sets 50 ohm)
-  Motor Arduino COM3. Generator amplitude is set BY HAND when the script asks.
-"""
+PORT = 'COM4'            # trigger Arduino on THIS PC
+SCOPE_IP = '172.16.43.220'  # check on the scope: Utility -> I/O
+MOTOR_PORT = 'COM3'      # added - motor Arduino on THIS PC
 
-import time, csv, os, numpy as np, serial, pyvisa
+STEPS_PER_MM = 194       # added - measured: 8000 steps = 41.3 mm
+DEPTH_AXIS = 0           # added - x = depth
+DEPTH_SIGN = +1          # added - +x moves AWAY from the face
+LAT_AXES = (1, 2)        # added - y, z = lateral
 
-# ---- setup (run once) ----
-SCOPE_IP, TRIG_PORT = '172.16.43.175', 'COM5'   # check these on this PC
-SENS = None          # mV/MPa from FOHS @ 0.48 MHz (None = mV only)
-F0 = 480e3
-scope = pyvisa.ResourceManager('@py').open_resource(f'TCPIP0::{SCOPE_IP}::inst0::INSTR'); scope.timeout = 15000
-for c in ['CH1:TER FIFTY','TRIG:A:EDGE:SOU CH2','TRIG:A:LEV:CH2 1.5','TRIG:A:MOD NORM',
-          'HOR:SCA 20E-6','HOR:POS 10','HOR:RECO 10000',
-          'DAT:SOU CH1','DAT:ENC RIB','WFMO:BYT_N 2','DAT:STAR 1','DAT:STOP 10000']:
-    scope.write(c)
-ard = serial.Serial(TRIG_PORT, 9600, timeout=1); time.sleep(2.5)
-os.makedirs('data_hydro', exist_ok=True)
+print('opening', PORT)
+ser = serial.Serial(PORT, 9600, timeout=1, write_timeout=2); time.sleep(2.5)
+print('Arduino ready')
 
-def measure(vpp, vrms=None, n=5, tx='T5', d_mm=18.3, csv_path='data_hydro/T5_power.csv'):
-    """Fire n bursts, read CH1, print + save p+/p- (steady-state cycles 8-14)."""
-    rows = []
+scope = pyvisa.ResourceManager('@py').open_resource(f'TCPIP0::{SCOPE_IP}::inst0::INSTR')   # added
+scope.write('TRIG:A:EDGE:SOU CH2'); scope.write('TRIG:A:LEV:CH2 1.5'); scope.write('TRIG:A:MOD NORM')  # added
+scope.write('ACQ:STOPA RUNST'); scope.write('ACQ:STATE RUN')      # added - free-running so take_mesurment works
+
+
+
+#----------------Nov 23 functions---------------------
+def distance_to_transducer(v, t, t_trigger, c=1487, gen_delay=0.45e-6, f0=480e3):
+    """distance (mm) = (time received - time triggered) x speed of sound"""
+    noise = v[t < t_trigger]                                  # before the trigger = just noise
+    v = v - np.median(noise)                                  # remove DC offset
+    after = t > t_trigger + 5e-6                              # ignore trigger crosstalk (<7 mm)
+    # added - smooth 480 kHz envelope so the threshold can't jump between cycles
+    k = int(round(1 / (f0 * (t[1] - t[0]))))
+    env = 2 * np.abs(np.convolve(v * np.exp(-2j * np.pi * f0 * t), np.ones(k) / k, 'same'))
+    t_arr = t[after][np.argmax(env[after] > 0.5 * env[after].max())]   # first point at 50% of the burst
+    return (t_arr - t_trigger - gen_delay) * c * 1e3
+
+# record the start position
+
+def record(vpp, n=5, tx='T10'):
+    # find center first - include the function
+    folder = os.path.join(tx, f'{vpp:g}Vpp')            # e.g. T5\1Vpp, T5\1.5Vpp ...
+    os.makedirs(folder, exist_ok=True)
     for k in range(n):
-        scope.write('ACQ:STOPA SEQ'); scope.write('ACQ:STATE RUN'); time.sleep(0.15)
-        ard.write(b'1'); t0 = time.time()
-        while scope.query('ACQ:STATE?').strip() == '1':
-            if time.time() - t0 > 5: raise TimeoutError('no trigger - check Arduino -> CH2')
-            time.sleep(0.02)
-        raw = scope.query_binary_values('CURV?', datatype='h', is_big_endian=True, container=np.array)
-        ymu, yof, yze, dt, tz = (float(scope.query(q)) for q in ('WFMO:YMU?','WFMO:YOF?','WFMO:YZE?','WFMO:XINCR?','WFMO:XZE?'))
-        v = (raw - yof) * ymu + yze; t = tz + np.arange(v.size) * dt
-        x = v - np.median(v[t < 0]); noise = np.std(v[t < 0])
-        m = int(round(1 / (F0 * dt))); env = np.lib.stride_tricks.sliding_window_view(np.abs(x), m).max(axis=1)
-        t2 = t[:env.size]; pk = env[t2 > 0].max()
-        if pk > 0.95 * 5 * float(scope.query('CH1:SCA?')): print('  ! CLIPPED - increase CH1 V/div on the scope')
-        ta = t2[np.argmax((env > 0.2 * pk) & (t2 > 0))]
-        g = (t >= ta + 8 / F0) & (t <= ta + 14 / F0)
-        pp, pm = x[g].max() * 1e3, x[g].min() * 1e3
-        rows.append([tx, d_mm, vpp, vrms, k, ta * 1e6, pp, pm, pp / SENS if SENS else '', pm / SENS if SENS else '', 20*np.log10(pk/noise)])
-        np.save(f'data_hydro/{tx}_{vpp:g}Vpp_shot{k}.npy', np.vstack([t, v]))
-    new = not os.path.exists(csv_path)
-    with open(csv_path, 'a', newline='') as f:
-        w = csv.writer(f)
-        if new: w.writerow(['tx','d_mm','vpp','vrms','shot','t_arr_us','p_plus_mV','p_minus_mV','p_plus_MPa','p_minus_MPa','snr_db'])
-        w.writerows(rows)
-    r = np.array([[q[5], q[6], q[7]] for q in rows])
-    msg = f'{vpp:g} Vpp: arrival {r[:,0].mean():.1f} us | p+ {r[:,1].mean():.1f} mV | p- {r[:,2].mean():.1f} mV (sd {r[:,2].std():.1f})'
-    if SENS: msg += f' | p+ {r[:,1].mean()/SENS:.3f} / p- {r[:,2].mean()/SENS:.3f} MPa'
-    print(msg)
+        ser.write(b'1'); time.sleep(0.2)                  # added sleep - let the new burst land on screen
+        print(f'  shot {k}: fired, reading scope...', end=' ', flush=True)
+        measurement, t = take_mesurment(ip=SCOPE_IP)
+        t_trigger = -float(scope.query('WFMO:XZE?'))     # trigger position on the t axis (s)
+        print(f'distance: {distance_to_transducer(measurement, t, t_trigger):.2f} mm', end=' | ')
+        np.save(os.path.join(folder, f'{tx}_{vpp:g}Vpp_shot{k}.npy'), np.vstack([t, measurement]))
+        print(f'max {measurement.max()*1e3:.1f} mV, min {measurement.min()*1e3:.1f} mV')
+    print(f'distance: {distance_to_transducer(measurement, t, t_trigger):.2f} mm')
+
+
+# For T5
+#temp=21.7 gas=3.0mg/L02
+# ^ include this in excel sheet for each measurement
+# Also include the position maybe? at least how far back the hydrophone is from the transducer
+
+
+def find_center(motor_object, hifu_object, t_trigger=None, target_mm=18.24, iterations=3, n=3):
+    '''
+    Part 1: time of flight -> move the hydrophone to target_mm from the face.
+    Part 2: find the x-y beam centre at that depth (narrowing scan, like the original).
+    hifu_object: the open serial port to the trigger Arduino (ser)
+    t_trigger: trigger position on the scope time axis (s) - None = read it from the scope
+    Returns the final motor location (steps).
+    '''
+    # use this for 
+    def shoot():
+        hifu_object.write(b'1')                             # Arduino trigger and pulse
+        time.sleep(0.2)                                     # Let scope capture
+        return take_mesurment(ip=SCOPE_IP)
+
+    def move_mm(axis, mm):                                  # added back
+        d = [0, 0, 0]
+        d[axis] = int(round(mm * STEPS_PER_MM))             
+        motor_object.move(*d)                               # move(0, 1000, 0)
+
+    def dist():                                             # added
+        v, t = shoot()
+        tt = t_trigger if t_trigger is not None else -float(scope.query('WFMO:XZE?'))
+        return distance_to_transducer(v, t, tt)
+
+    # ---- part 1: depth from time of flight (move, then re-check and correct once) ----
+    # doesn't really work
+    """
+    for _ in range(0):
+        d = np.median([dist() for _ in range(n)])
+        steps = int(round((target_mm - d) * STEPS_PER_MM)) * DEPTH_SIGN
+        print(f'distance: {d:.2f} mm -> moving {target_mm - d:+.2f} mm ({steps:+d} steps on x)')
+        if not 3 < d < 60:
+            raise RuntimeError(f'ToF distance {d:.1f} mm looks wrong - check t_trigger / signal')
+        if input('  move? (y/n): ').strip().lower() != 'y':   # added - check before moving
+            return motor_object.location()
+        move_mm(DEPTH_AXIS, DEPTH_SIGN * (target_mm - d))
+    """
+
+    # ---- part 2: x-y centre; range halves each iteration (+/-6, 3, 1.5 mm; steps 1, 0.5, 0.25 mm) ----
+    for i in range(iterations):
+        span, step = 6 / 2**i, 1 / 2**i                         # +/- 6mm, 1mm steps
+        for ax in LAT_AXES:                                     # goes over the two axes (y, z) in turn
+            pos = np.arange(-span, span + 1e-9, step)
+            move_mm(ax, pos[0])                                 # go to the left edge
+            a = []
+            for k, p in enumerate(pos):
+                if k: move_mm(ax, step)
+                a.append(np.mean([np.ptp(shoot()[0]) for _ in range(n)]))   # shoots and calculates pp amplitude
+            best = pos[np.argmax(a)]                            # position of the largest value
+            move_mm(ax, best - pos[-1])                         # go back to the max
+            print(f'iter {i} axis {ax}: max {max(a)*1e3:.1f} mV at {best:+.2f} mm')
+
+    print(f'CENTRED - distance now {np.median([dist() for _ in range(n)]):.2f} mm')   # added
+    return motor_object.location()                              # Final positions
+
+
+## 2D map:
+
+# Natural focus = D^2*f/4*V = 15^2*0.48/4*1.481 = 18.24mm
+# therefore near field < 18.24mm and far field is > 18.24mm
+
+# similar to protocal 002
+# DOCUMENT
+def record_2D_map(vpp, n=3, tx='T4', save_raw=True):
+    # lambda = c/f = 1487/480e3 = 3.098 mm -> lambda/4 = 0.7745 mm -> x194 steps/mm = 150 steps (0.773 mm)
+    STEP = 150
+    folder = os.path.join(tx, f'{vpp:g}Vpp_2Dmap')
+    os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+
+    depths = np.arange(53) * STEP / STEPS_PER_MM           # 0 -> 40.2 mm from the start point
+    laterals = np.arange(-13, 14) * STEP / STEPS_PER_MM    # -10.05 -> +10.05 mm
+    amp_map = np.zeros((len(depths), len(laterals), n))    # A480 per shot (V)   <- for the report
+    ptp_map = np.zeros((len(depths), len(laterals), n))    # peak-to-peak per shot (V), for comparison
+
+    t_trig = -float(scope.query('WFMO:XZE?'))              # trigger position on the t axis (s)
+
+    def a480(v, t):                                        # 480 kHz amplitude of the sound only
+        k = int(round(1 / (480e3 * (t[1] - t[0]))))        # samples per cycle
+        env = 2 * np.abs(np.convolve((v - np.median(v)) * np.exp(-2j*np.pi*480e3*t), np.ones(k)/k, 'same'))
+        return env[t > t_trig + 5e-6].max()                # skip the first 5 us (trigger crosstalk)
+
+    motor.move(0, -13 * STEP, 0)                           # centre -> left edge (once)
+
+    for i in range(len(depths)):
+        if i: motor.move(STEP, 0, 0)                       # one step AWAY from the face (+x)
+
+        for j in range(len(laterals)):
+            if j: motor.move(0, STEP, 0)                   # one step right (+y)
+            for k in range(n):
+                ser.write(b'1'); time.sleep(0.2)
+                measurement, t = take_mesurment(ip=SCOPE_IP)
+                amp_map[i, j, k] = a480(measurement, t)
+                ptp_map[i, j, k] = np.ptp(measurement)
+                if save_raw:
+                    np.save(os.path.join(folder, 'raw', f'{tx}_d{i:02d}_l{j:02d}_s{k}.npy'), np.vstack([t, measurement]))
+
+        motor.move(0, -26 * STEP, 0)                       # right edge -> left edge
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map)          # saved every row
+        np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        print(f'row {i+1}/{len(depths)}: depth {depths[i]:.2f} mm, peak {amp_map[i].mean(axis=1).max()*1e3:.1f} mV')
+
+    np.save(os.path.join(folder, f'{tx}_depths.npy'), depths)
+    np.save(os.path.join(folder, f'{tx}_laterals.npy'), laterals)
+    print('2D map saved in', folder)
+
+# also need to do the area of the face of the trnasducer at the natural focus point
+# DOCUMENT THIS
+def record_cross_section(vpp, n=3, tx='T4', save_raw=True):
+    # lambda/4 = 0.7745 mm -> 150 steps (0.773 mm); grid +/-13 steps = +/-10.05 mm in y and z
+    STEP = 150
+    folder = os.path.join(tx, f'{vpp:g}Vpp_YZslice')
+    os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+
+    ys = np.arange(-13, 14) * STEP / STEPS_PER_MM          # -10.05 -> +10.05 mm
+    zs = np.arange(-13, 14) * STEP / STEPS_PER_MM
+    amp_map = np.zeros((len(zs), len(ys), n))              # A480 per shot (V)
+    ptp_map = np.zeros((len(zs), len(ys), n))
+
+    t_trig = -float(scope.query('WFMO:XZE?'))
+
+    def a480(v, t):                                        # 480 kHz amplitude of the sound only
+        k = int(round(1 / (480e3 * (t[1] - t[0]))))
+        env = 2 * np.abs(np.convolve((v - np.median(v)) * np.exp(-2j*np.pi*480e3*t), np.ones(k)/k, 'same'))
+        return env[t > t_trig + 5e-6].max()
+
+    motor.move(0, -13 * STEP, -13 * STEP)                  # centre -> corner (y = -10, z = -10), once
+
+    for i in range(len(zs)):
+        if i: motor.move(0, 0, STEP)                       # next row: z up one step  (x never moves)
+
+        for j in range(len(ys)):
+            if j: motor.move(0, STEP, 0)                   # step right in y
+            for k in range(n):
+                ser.write(b'1'); time.sleep(0.2)
+                measurement, t = take_mesurment(ip=SCOPE_IP)
+                amp_map[i, j, k] = a480(measurement, t)
+                ptp_map[i, j, k] = np.ptp(measurement)
+                if save_raw:
+                    np.save(os.path.join(folder, 'raw', f'{tx}_z{i:02d}_y{j:02d}_s{k}.npy'), np.vstack([t, measurement]))
+
+        motor.move(0, -26 * STEP, 0)                       # back to y = -10 for the next row
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map)          # saved every row
+        np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        print(f'row {i+1}/{len(zs)}: z {zs[i]:+.2f} mm, peak {amp_map[i].mean(axis=1).max()*1e3:.1f} mV')
+
+    np.save(os.path.join(folder, f'{tx}_ys.npy'), ys)
+    np.save(os.path.join(folder, f'{tx}_zs.npy'), zs)
+    print('YZ slice saved in', folder)
 
 
 
-"""
-import argparse, csv, json, os, sys, time
-from datetime import datetime
-import numpy as np
-
-# ============================== CONFIG ==============================
-CONFIG_CHECKED   = False          # set True after filling in everything below
-SCOPE_IP         = '172.16.43.175'
-TRIG_PORT        = 'COM5'
-MOTOR_PORT       = 'COM3'
-
-STEPS_PER_MM     = 200.0          # MEASURE with calipers (repo says 200 / 275 / 3200)
-AXIAL_AXIS       = 'z'            # stage axis that moves toward/away from the transducer
-AXIAL_AWAY_SIGN  = +1             # +1 if +steps on AXIAL_AXIS moves the hydrophone AWAY from the face
-LATERAL_AXES     = ('x', 'y')     # the two side-to-side axes
-
-SENS_mV_per_MPa  = None           # from FOHS Frequency Response Viewer @ 0.48 MHz (None = report mV only)
-WATER_TEMP_C     = 22.0
-F0               = 480e3
-BURST_CYCLES     = 20
-T_OFFSET_US      = 0.45           # trigger -> burst start (generator). Other system delays add to this.
-
-D_MIN_MM         = 3.0            # never closer than this to the face
-D_NEARFIELD_MM   = 18.3           # a^2/lambda for 15 mm disc at 480 kHz
-LAT_LIMIT_MM     = 20.0
-N_REPEATS        = 3              # shots per point
-
-# power sweep
-POWER_LEVELS_VPP = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
-CENTRE_SPAN_MM   = 3.0            # lateral centring search +/- this, 0.5 mm steps
-FIND_AXIAL_MAX   = True           # search 14-24 mm for the real last axial maximum
-AXIAL_SEARCH_MM  = (14.0, 24.0, 0.5)
-
-# field map (T5)
-FIELD_VPP        = 2.0
-AXIAL_NEAR       = (D_MIN_MM, 25.0, 0.5)   # start, stop, step (mm)
-AXIAL_FAR        = (26.0, 60.0, 1.0)
-LAT_DEPTHS_MM    = ['peak', 30.0]          # 'peak' = last axial maximum found
-LAT_SPAN_MM      = 15.0
-LAT_STEP_MM      = 0.5
-PLANE            = dict(enabled=False, axial=(D_MIN_MM, 60.0, 1.0), lateral_span=15.0, lateral_step=1.0)
-# ====================================================================
-
-SCALES = [1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0]
+#IMPORT MATTS FIND FOCUS AND USE THAT TO FIND THE FOCUS OF THE TRANSDUCER
 
 
-def c_water(T):  # Marczak (1997), m/s
-    return (1402.385 + 5.038813*T - 5.799136e-2*T**2 + 3.287156e-4*T**3
-            - 1.398845e-6*T**4 + 2.787860e-9*T**5)
 
 
-# ------------------------------ scope ------------------------------
-class Scope:
-    def __init__(self, ip):
-        import pyvisa
-        self.s = pyvisa.ResourceManager('@py').open_resource(f'TCPIP0::{ip}::inst0::INSTR')
-        self.s.timeout = 15000
-        self.idn = self.s.query('*IDN?').strip()
-        self.s.write('HEAD ON'); self.saved = self.s.query('SET?').strip(); self.s.write('HEAD OFF')
-        w = self.s.write
-        w('SEL:CH1 ON'); w('CH1:TER FIFTY'); w('CH1:COUP DC'); w('CH1:POS 0'); w('CH1:OFFS 0')
-        w('SEL:CH2 ON'); w('CH2:TER MEG')
-        w('TRIG:A:EDGE:SOU CH2'); w('TRIG:A:EDGE:SLO RIS'); w('TRIG:A:LEV:CH2 1.5'); w('TRIG:A:MOD NORM')
-        w('HOR:SCA 20E-6'); w('HOR:POS 10'); w('HOR:RECO 10000')
-        w('DAT:SOU CH1'); w('DAT:ENC RIB'); w('WFMO:BYT_N 2'); w('DAT:STAR 1'); w('DAT:STOP 10000')
-        self.scale = 0.02; self.set_scale(self.scale)
+# =====================================================================================================
+#  ADD-ON (Nov 28) - nothing above this line is changed
+#  - FastMotor: keeps the motor port open (no 2 s Arduino reset per move) -> ~2x faster scans
+#  - find_center_fast / check_alignment: half-max centroid centring in the far field (~3 min)
+#  - record_1D_lines: y, z through the centre + axial line, at 8x Nyquist (lambda/32)
+#  - record_2D_map_fine: depth x lateral map at 2x Nyquist (lambda/8)
+#  - every scan writes params.json with the key values (wavelength, step, ranges, ...)
+# =====================================================================================================
+import json, datetime
 
-    def set_scale(self, v):
-        self.scale = v; self.s.write(f'CH1:SCA {v:g}')
-
-    def shot(self, trig, timeout=5.0):
-        self.s.write('ACQ:STOPA SEQ'); self.s.write('ACQ:STATE RUN'); time.sleep(0.15)
-        trig.fire(); t0 = time.time()
-        while self.s.query('ACQ:STATE?').strip() == '1':
-            if time.time() - t0 > timeout:
-                raise TimeoutError('scope never triggered (Arduino -> CH2?)')
-            time.sleep(0.02)
-        raw = self.s.query_binary_values('CURV?', datatype='h', is_big_endian=True, container=np.array)
-        ymu, yof, yze, xin, xze = (float(self.s.query(q)) for q in
-                                   ('WFMO:YMU?', 'WFMO:YOF?', 'WFMO:YZE?', 'WFMO:XINCR?', 'WFMO:XZE?'))
-        return (raw - yof) * ymu + yze, xze + np.arange(raw.size) * xin
-
-    def restore(self):
-        try:
-            self.s.write('HEAD ON'); self.s.write(self.saved); self.s.write('HEAD OFF'); self.s.write('ACQ:STATE RUN')
-            print('Scope settings restored.')
-        except Exception as e:
-            print('Could not restore scope settings:', e)
+F0       = 480e3                                # drive frequency (Hz)
+C_WATER  = 1487                                 # speed of sound in water (m/s), ~21 C
+LAM_MM   = C_WATER / F0 * 1e3                   # wavelength = 3.098 mm
+NYQ_MM   = LAM_MM / 4                           # Nyquist step for an amplitude map = lambda/4 = 0.775 mm
+STEP_1D  = 19                                   # lambda/32 = 8x Nyquist  -> 19 steps = 0.098 mm
+STEP_2D  = 75                                   # lambda/8  = 2x Nyquist  -> 75 steps = 0.387 mm
+MIN_MM   = 1                                    # never move closer to the face than this (mm)
 
 
-class Trigger:
-    def __init__(self, port):
-        import serial
-        self.ser = serial.Serial(port, 9600, timeout=1)
-        time.sleep(2.5); self.ser.reset_input_buffer()
+class FastMotor(Motor):
+    """Same as Motor, but the serial port stays open, so each move doesn't reset the Arduino (saves ~2 s/move).
+    Waits for the Arduino's reply after each move, like SerialArduino does (timeout = max wait in s)."""
+    def __init__(self, com_port, step_size=1, speed=1, timeout=30):
+        super().__init__(com_port=com_port, baudrate=9600, step_size=step_size, speed=speed)
+        self._ser = serial.Serial(com_port, 9600, timeout=timeout); time.sleep(2.5)
 
-    def fire(self):
-        self.ser.reset_input_buffer(); self.ser.write(b'1')
+    def send_command(self, command):
+        self._ser.reset_input_buffer(); self._ser.write(command)
+        return self._ser.readline().decode(errors='ignore').strip()
 
     def close(self):
-        self.ser.close()
+        self._ser.close()
 
 
-# ------------------------------ analysis ------------------------------
-def analyze(v, t):
-    #Burst arrival, steady-state p+/p- (V), SNR. Uses cycles 8-14 of the burst (before echoes).
-    pre = v[t < 0] if np.any(t < 0) else v[: v.size // 20]
-    base, noise = np.median(pre), max(np.std(pre), 1e-12)
-    x = v - base
-    n_per = max(int(round(1 / (F0 * (t[1] - t[0])))), 1)
-    env = np.abs(x)
-    if env.size > n_per:
-        env = np.lib.stride_tricks.sliding_window_view(env, n_per).max(axis=1)
-        env = np.concatenate([env, np.full(n_per - 1, env[-1])])
-    pk = env[t > 0].max() if np.any(t > 0) else env.max()
-    out = dict(valid=bool(pk > 6 * noise), snr_db=float(20 * np.log10(pk / noise)), noise_V=float(noise),
-               t_arr_us=np.nan, p_plus_V=np.nan, p_minus_V=np.nan, ss_vpp_V=np.nan,
-               max_V=float(x.max()), min_V=float(x.min()))
-    if not out['valid']:
-        return out
-    i0 = np.argmax((env > 0.2 * pk) & (t > 0))
-    ta = t[i0]
-    g = (t >= ta + 8 / F0) & (t <= ta + 14 / F0)
-    if g.sum() < 3:
-        g = (t >= ta) & (t <= ta + BURST_CYCLES / F0)
-    out.update(t_arr_us=float(ta * 1e6), p_plus_V=float(x[g].max()), p_minus_V=float(x[g].min()),
-               ss_vpp_V=float(x[g].max() - x[g].min()))
+def fire_and_read(n):
+    """Fire n bursts and read CH1 after each. Returns [(v, t), ...]. Retries USB / scope hiccups."""
+    out = []
+    for _ in range(n):
+        for attempt in range(5):
+            try:
+                ser.write(b'1'); time.sleep(0.2)
+                out.append(take_mesurment(ip=SCOPE_IP)); break
+            except Exception as e:
+                print(f'  {type(e).__name__} - retrying ({attempt + 1}/5)'); time.sleep(3)
+                if isinstance(e, serial.SerialException):
+                    ser.close(); time.sleep(2); ser.open(); time.sleep(2.5)
+        else:
+            raise RuntimeError('trigger / scope not responding')
     return out
 
 
-def to_MPa(V):
-    return None if SENS_mV_per_MPa is None or V is None or np.isnan(V) else V * 1e3 / SENS_mV_per_MPa
+def a480_of(v, t, t_trig):
+    """480 kHz amplitude of the sound only (V): lock-in envelope, skipping 5 us of trigger crosstalk."""
+    k = int(round(1 / (F0 * (t[1] - t[0]))))
+    env = 2 * np.abs(np.convolve((v - np.median(v)) * np.exp(-2j * np.pi * F0 * t), np.ones(k) / k, 'same'))
+    return env[t > t_trig + 5e-6].max()
 
 
-# ------------------------------ rig ------------------------------
-class Rig:
-    def __init__(self, tx, mode):
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from xyz_positioner import Motor
-        self.tx, self.mode = tx, mode
-        self.out = os.path.join('data_hydro', f'{tx}_{mode}_{datetime.now():%Y%m%d_%H%M%S}')
-        os.makedirs(self.out, exist_ok=True)
-        print('Saving to', self.out)
-        self.scope = Scope(SCOPE_IP); print('Scope:', self.scope.idn)
-        self.trig = Trigger(TRIG_PORT)
-        self.motor = Motor(com_port=MOTOR_PORT, baudrate=9600, step_size=1, speed=1)
-        self.spm = STEPS_PER_MM / self.motor.step_size
-        self.steps = {'x': 0, 'y': 0, 'z': 0}      # steps moved since script start
-        self.ref = None                            # (lat1, lat2, d) in mm at script start
-        self.vpp_set = None; self.vrms = None
-        self.npt = 0
-        self.csv = open(os.path.join(self.out, 'points.csv'), 'w', newline='')
-        self.w = csv.writer(self.csv)
-        self.w.writerow(['scan', 'idx', 'lat1_mm', 'lat2_mm', 'd_mm', 'vpp_set', 'vrms_box', 'shot',
-                         't_arr_us', 'p_plus_V', 'p_minus_V', 'ss_vpp_V', 'p_plus_MPa', 'p_minus_MPa',
-                         'snr_db', 'ch1_scale', 'file'])
-        cfg = {k: v for k, v in globals().items() if k.isupper() and isinstance(v, (int, float, str, list, tuple, dict, type(None)))}
-        json.dump(cfg, open(os.path.join(self.out, 'config.json'), 'w'), indent=1, default=str)
-
-    # --- positions (mm). lat1/lat2 = LATERAL_AXES, d = distance from face
-    def set_reference(self, d_mm):
-        self.ref = (0.0, 0.0, float(d_mm)); self.steps = {'x': 0, 'y': 0, 'z': 0}
-
-    def pos(self):
-        a1, a2 = LATERAL_AXES
-        return (self.steps[a1] / self.spm, self.steps[a2] / self.spm,
-                self.ref[2] + AXIAL_AWAY_SIGN * self.steps[AXIAL_AXIS] / self.spm)
-
-    def goto(self, lat1=None, lat2=None, d=None):
-        c1, c2, cd = self.pos()
-        lat1 = c1 if lat1 is None else lat1; lat2 = c2 if lat2 is None else lat2; d = cd if d is None else d
-        if d < D_MIN_MM - 1e-9:
-            raise ValueError(f'refusing to move to d = {d:.2f} mm (< D_MIN_MM = {D_MIN_MM})')
-        if abs(lat1) > LAT_LIMIT_MM or abs(lat2) > LAT_LIMIT_MM:
-            raise ValueError('lateral target beyond LAT_LIMIT_MM')
-        tgt = {LATERAL_AXES[0]: round(lat1 * self.spm), LATERAL_AXES[1]: round(lat2 * self.spm),
-               AXIAL_AXIS: round(AXIAL_AWAY_SIGN * (d - self.ref[2]) * self.spm)}
-        delta = {a: tgt[a] - self.steps[a] for a in 'xyz'}
-        # move away from the face first, toward it last (never cut the corner toward the face)
-        if AXIAL_AWAY_SIGN * delta[AXIAL_AXIS] > 0:
-            order = [AXIAL_AXIS] + list(LATERAL_AXES)
-        else:
-            order = list(LATERAL_AXES) + [AXIAL_AXIS]
-        for a in order:
-            if delta[a]:
-                m = [0, 0, 0]; m['xyz'.index(a)] = delta[a]
-                self.motor.move(*m); self.steps[a] += delta[a]
-
-    # --- measurement
-    def shoot(self, scan, keep=True, repeats=N_REPEATS):
-        #N repeats at the current point with auto-ranging. Returns list of analysis dicts.
-        res = []
-        for k in range(repeats):
-            for _ in range(6):
-                v, t = self.scope.shot(self.trig)
-                peak = np.max(np.abs(v - np.median(v)))
-                clipped = peak > 4.7 * self.scope.scale
-                small = peak < 1.0 * self.scope.scale
-                i = SCALES.index(min(SCALES, key=lambda s: abs(s - self.scope.scale)))
-                if clipped and i < len(SCALES) - 1:
-                    self.scope.set_scale(SCALES[i + 1]); continue
-                if small and i > 0 and peak < 0.4 * SCALES[i]:
-                    self.scope.set_scale(SCALES[i - 1]); continue
-                break
-            a = analyze(v, t)
-            fn = ''
-            if keep:
-                fn = f'{self.npt:05d}.npz'
-                np.savez_compressed(os.path.join(self.out, fn), v=v.astype(np.float32),
-                                    t0=t[0], dt=t[1] - t[0], pos=np.array(self.pos()), shot=k)
-                self.npt += 1
-                l1, l2, d = self.pos()
-                self.w.writerow([scan, self.npt - 1, f'{l1:.3f}', f'{l2:.3f}', f'{d:.3f}', self.vpp_set, self.vrms, k,
-                                 a['t_arr_us'], a['p_plus_V'], a['p_minus_V'], a['ss_vpp_V'],
-                                 to_MPa(a['p_plus_V']), to_MPa(a['p_minus_V']), a['snr_db'],
-                                 self.scope.scale, fn])
-                self.csv.flush()
-            res.append(a)
-        return res
-
-    @staticmethod
-    def mean(res, key='ss_vpp_V'):
-        x = np.array([r[key] for r in res], float)
-        return float(np.nanmean(x)) if np.any(~np.isnan(x)) else np.nan
-
-    # --- searches
-    def _line_peak(self, k, xs, scan):
-        vals = []
-        for x in xs:
-            self.goto(**({'lat1': x} if k == 0 else {'lat2': x}))
-            vals.append(self.mean(self.shoot(scan, keep=True, repeats=1)))
-        vals = np.nan_to_num(np.array(vals)); i = int(np.argmax(vals))
-        best = float(xs[i])
-        if 0 < i < len(xs) - 1:                                     # parabola through the top 3 points
-            y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]; den = y0 - 2 * y1 + y2
-            if den < 0: best += 0.5 * (y0 - y2) / den * (xs[1] - xs[0])
-        return best, vals.max(), i in (0, len(xs) - 1)
-
-    def centre(self, span=CENTRE_SPAN_MM, step=0.5, scan='centre'):
-        #Coarse (+/- 2*span, 1 mm) then fine (+/- span/2, step) search on each lateral axis.
-        for k, ax in enumerate(LATERAL_AXES):
-            c = self.pos()[k]
-            b, pk, edge = self._line_peak(k, np.arange(c - 2 * span, c + 2 * span + 1e-9, 1.0), scan)
-            if edge:
-                print(f'  ! peak at the edge of the coarse search on {ax} - beam is further off; jog closer')
-            b, pk, _ = self._line_peak(k, np.arange(b - span / 2, b + span / 2 + 1e-9, step), scan)
-            self.goto(**({'lat1': b} if k == 0 else {'lat2': b}))
-            print(f'  centred {ax}: {b:+.2f} mm (peak {pk*1e3:.1f} mV)')
-
-    def axial_max(self, rng=AXIAL_SEARCH_MM, scan='axialsearch'):
-        ds = np.arange(rng[0], rng[1] + 1e-9, rng[2]); vals = []
-        for d in ds[::-1]:                                          # far -> near
-            self.goto(d=d); vals.append(self.mean(self.shoot(scan, keep=True, repeats=1)))
-        vals = np.array(vals[::-1]); dbest = float(ds[np.nanargmax(vals)])
-        self.goto(d=dbest)
-        print(f'  last axial max at d = {dbest:.1f} mm (searched {rng[0]}-{rng[1]} mm)')
-        return dbest
-
-    def close(self):
-        for f in (self.csv.close, self.trig.close, self.scope.restore):
-            try: f()
-            except Exception: pass
+def save_params(folder, **kw):
+    """Write the key scan values next to the data."""
+    p = dict(date=datetime.datetime.now().isoformat(timespec='seconds'), f0_Hz=F0, c_m_per_s=C_WATER,
+             wavelength_mm=round(LAM_MM, 4), nyquist_step_mm=round(NYQ_MM, 4), steps_per_mm=STEPS_PER_MM, **kw)
+    with open(os.path.join(folder, 'params.json'), 'w') as f:
+        json.dump(p, f, indent=2, default=float)
 
 
-# ------------------------------ helpers ------------------------------
-def ask_float(prompt, default=None):
-    while True:
-        s = input(f'{prompt}' + (f' [{default}]' if default is not None else '') + ': ').strip()
-        if s == '':
-            return default
-        try:
-            return float(s)
-        except ValueError:
-            print('  please type a number (or just Enter)')
+# ------------------------------------------------ centring ------------------------------------------------
+def centre_line(motor, axis, span=8, step_mm=1.0, n=2, edge_frac=0.3):
+    """Scan one lateral axis +/-span mm around the current point and park on the beam centre.
+    Two estimates:
+      - centroid of the half-max region around the peak (accurate in the smooth far field)
+      - midpoint of the beam's outer edges (first/last point above edge_frac x max) - robust to near-field hot spots
+    If they agree within 0.5 mm -> use the centroid; otherwise -> use the edge midpoint and warn.
+    Returns the chosen centre offset (mm)."""
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    s = int(round(step_mm * STEPS_PER_MM)); m = int(round(span / step_mm))
+    offs = np.arange(-m, m + 1) * s                              # motor steps
+    a, here = [], 0
+    for off in offs:
+        d = [0, 0, 0]; d[axis] = int(off - here); motor.move(*d); here = off
+        a.append(np.mean([a480_of(v, t, t_trig) for v, t in fire_and_read(n)]))
+    a = np.array(a); pos = offs / STEPS_PER_MM
+
+    i = int(a.argmax()); l = r = i                               # 1) half-max centroid around the peak
+    while l > 0 and a[l - 1] >= a.max() / 2: l -= 1
+    while r < len(a) - 1 and a[r + 1] >= a.max() / 2: r += 1
+    c_cent = np.sum(pos[l:r + 1] * a[l:r + 1]) / np.sum(a[l:r + 1])
+
+    above = np.where(a >= edge_frac * a.max())[0]                # 2) midpoint of the outer beam edges
+    c_edge = (pos[above[0]] + pos[above[-1]]) / 2
+
+    edge_hit = above[0] == 0 or above[-1] == len(a) - 1          # beam wider than the scan -> edges unreliable
+    agree = abs(c_cent - c_edge) < 0.5
+    c = c_cent if (agree or edge_hit) else c_edge
+    pre = int(round(1.0 * STEPS_PER_MM))                                             # anti-backlash: overshoot 1 mm,
+    d = [0, 0, 0]; d[axis] = int(round(c * STEPS_PER_MM) - here) - pre; motor.move(*d)   # then approach the centre
+    d = [0, 0, 0]; d[axis] = pre; motor.move(*d)                                      # from the same side as the scan
+
+    print(f'  axis {"xyz"[axis]}: centroid {c_cent:+.2f}, edge-midpoint {c_edge:+.2f} mm -> using {c:+.2f} '
+          f'({"agree" if agree else "DISAGREE: hot spot? used edges - better to centre further from the face"}), '
+          f'peak {a.max() * 1e3:.1f} mV')
+    if above[0] == 0 or above[-1] == len(a) - 1:
+        print('    <-- beam reaches the scan edge: increase span or re-place by eye')
+    return c
 
 
-def set_level(rig, vpp, ask_vrms=True):
-    input(f'\n>>> Set generator to {vpp:g} Vpp, then press Enter...')
-    rig.vpp_set = vpp
-    rig.vrms = ask_float('    Vrms at box input (Enter to skip)', None) if ask_vrms else None
 
 
-def frange(a, b, s):
-    return list(np.round(np.arange(a, b + 1e-9, s), 4))
+
+def find_center_fast(motor, span=8, n=2):
+    """y, z, then y again (z changed). ~51 points, ~2-3 min with FastMotor. Returns (dy, dz) total offset."""
+    dy = centre_line(motor, 1, span, n=n); dz = centre_line(motor, 2, span, n=n); dy += centre_line(motor, 1, span, n=n)
+    return dy, dz
 
 
-def report(name, res):
-    a = res[0]
-    if not a['valid']:
-        return f'{name}: no signal (SNR {a["snr_db"]:.0f} dB)'
-    pp = Rig.mean(res); pplus = Rig.mean(res, 'p_plus_V'); pmin = Rig.mean(res, 'p_minus_V')
-    s = f'{name}: arrival {a["t_arr_us"]:.1f} us | ss Vpp {pp*1e3:.1f} mV | p+ {pplus*1e3:.1f} / p- {pmin*1e3:.1f} mV'
-    if SENS_mV_per_MPa:
-        s += f' | p+ {to_MPa(pplus):.3f} / p- {to_MPa(pmin):.3f} MPa'
-    return s + f' | SNR {a["snr_db"]:.0f} dB'
+def check_alignment(motor, current_mm, near_mm=12, span=8):
+    """Centre at the current (far) depth, move toward the face to near_mm, centre again.
+    Shift > 0.5 mm over ~20 mm => transducer tilted: fix the mount. Leaves the stage centred at near_mm."""
+    if near_mm < MIN_MM: raise ValueError('near_mm too close to the face')
+    print(f'centring at {current_mm:.1f} mm'); find_center_fast(motor, span)
+    motor.move(DEPTH_SIGN * int(round((near_mm - current_mm) * STEPS_PER_MM)), 0, 0)
+    print(f'centring at {near_mm:.1f} mm'); dy, dz = find_center_fast(motor, span)
+    L = current_mm - near_mm
+    print(f'shift over {L:.1f} mm: y {dy:+.2f} mm ({np.degrees(np.arctan(dy / L)):+.1f} deg), '
+          f'z {dz:+.2f} mm ({np.degrees(np.arctan(dz / L)):+.1f} deg)  ->  '
+          + ('ALIGNED' if max(abs(dy), abs(dz)) < 0.5 else 'TILTED - fix the mount'))
+    return dy, dz
 
 
-# ------------------------------ modes ------------------------------
-def mode_jog(rig):
-    rig.set_reference(ask_float('Current distance from face (mm) - rough is fine', 30.0))
-    c = c_water(WATER_TEMP_C)
-    while True:
-        cmd = input('jog> ').strip().split()
-        if not cmd: continue
-        try:
-            k = cmd[0].lower()
-            if k == 'q': break
-            elif k in ('x', 'y', 'z') and len(cmd) == 2:
-                l1, l2, d = rig.pos(); dv = float(cmd[1])
-                if k == AXIAL_AXIS: rig.goto(d=d + AXIAL_AWAY_SIGN * dv)
-                elif k == LATERAL_AXES[0]: rig.goto(lat1=l1 + dv)
-                else: rig.goto(lat2=l2 + dv)
-            elif k == 'd': rig.goto(d=float(cmd[1]))
-            elif k == 'setd': rig.set_reference(float(cmd[1]))
-            elif k == 'f': print(report('shot', rig.shoot('jog', keep=False, repeats=1)))
-            elif k == 'c': rig.centre(scan='jog_centre')
-            elif k == 'a': rig.axial_max(scan='jog_axial')
-            elif k == 'tof':
-                a = rig.shoot('jog', keep=False, repeats=1)[0]
-                print(f'  arrival {a["t_arr_us"]:.2f} us -> d ~ {c*(a["t_arr_us"]-T_OFFSET_US)*1e-3:.1f} mm '
-                      f'(upper bound: other system delays not removed)')
-            elif k == 'cal':
-                a1 = rig.shoot('jog', keep=False, repeats=3); l1, l2, d = rig.pos()
-                rig.goto(d=d + 5.0); a2 = rig.shoot('jog', keep=False, repeats=3); rig.goto(d=d)
-                dt = (Rig.mean(a2, 't_arr_us') - Rig.mean(a1, 't_arr_us')) * 1e-6
-                d_true = c * dt * 1e3
-                print(f'  commanded 5.00 mm, ToF says {d_true:.2f} mm -> STEPS_PER_MM should be '
-                      f'~{STEPS_PER_MM * 5.0 / d_true:.0f} (now {STEPS_PER_MM:g})')
-            elif k == 'p':
-                l1, l2, d = rig.pos(); print(f'  {LATERAL_AXES[0]} {l1:+.2f} mm, {LATERAL_AXES[1]} {l2:+.2f} mm, d {d:.2f} mm')
-            else: print('  ?')
-        except Exception as e:
-            print('  error:', e)
+def find_focus(motor, current_mm, stop_mm=30, step_mm=0.5, n=2):
+    """Step AWAY from the face along the axis from current_mm to stop_mm, measure A480 at each point,
+    then move back to the maximum (the natural focus). Start centred, at ~10-12 mm. Returns focus depth (mm)."""
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    s = int(round(step_mm * STEPS_PER_MM))
+    depths = current_mm + np.arange(int(round((stop_mm - current_mm) / step_mm)) + 1) * s / STEPS_PER_MM
+    a = []
+    for i, d in enumerate(depths):
+        if i: motor.move(DEPTH_SIGN * s, 0, 0)                                   # one step away from the face
+        a.append(np.mean([a480_of(v, t, t_trig) for v, t in fire_and_read(n)]))
+        print(f'  {d:5.1f} mm: {a[-1] * 1e3:6.1f} mV')
+    i = int(np.argmax(a))
+    pre = int(round(1.0 * STEPS_PER_MM))                                         # anti-backlash: go 1 mm past toward the face,
+    motor.move(DEPTH_SIGN * (int(round((depths[i] - depths[-1]) * STEPS_PER_MM)) - pre), 0, 0)
+    motor.move(DEPTH_SIGN * pre, 0, 0)                                           # then approach the peak moving away (same as the scan)
+    print(f'FOCUS at {depths[i]:.1f} mm ({a[i] * 1e3:.1f} mV, {a[i] * 1e3 / 169.1:.3f} MPa)' +
+          ('   <-- at the end of the range: increase stop_mm' if i == len(a) - 1 else ''))
+    return float(depths[i])
 
 
-def mode_power(rig):
-    print(f'\nPOWER SWEEP {rig.tx}: hydrophone should be ~on axis, ~{D_NEARFIELD_MM} mm from the face (use jog first).')
-    rig.set_reference(ask_float('Current distance from face (mm)', D_NEARFIELD_MM))
-    set_level(rig, 2.0, ask_vrms=False)
-    print('Centring...'); rig.centre()
-    d0 = rig.axial_max() if FIND_AXIAL_MAX else rig.pos()[2]
-    print('Re-centring at the measurement depth...'); rig.centre(span=1.5)
-    l1, l2, d = rig.pos(); print(f'Measuring at {LATERAL_AXES[0]} {l1:+.2f}, {LATERAL_AXES[1]} {l2:+.2f}, d {d:.2f} mm')
-    rows = []
-    for vpp in POWER_LEVELS_VPP:
-        set_level(rig, vpp)
-        res = rig.shoot('power')
-        print('   ' + report(f'{vpp:g} Vpp', res))
-        rows.append((vpp, rig.vrms, Rig.mean(res, 'p_plus_V'), Rig.mean(res, 'p_minus_V'), Rig.mean(res)))
-    V = np.array([r[0] for r in rows]); pm = -np.array([r[3] for r in rows])
-    ok = ~np.isnan(pm)
-    if ok.sum() >= 2:
-        slope = float(np.sum(V[ok] * pm[ok]) / np.sum(V[ok] ** 2))
-        lin = 1 - np.sum((pm[ok] - slope * V[ok]) ** 2) / np.sum((pm[ok] - pm[ok].mean()) ** 2)
-        msg = f'|p-| = {slope*1e3:.2f} mV per Vpp (R^2 {lin:.4f})'
-        if SENS_mV_per_MPa: msg += f' = {to_MPa(slope):.4f} MPa per Vpp'
-        print('\nRESULT ' + rig.tx + ': ' + msg)
-    with open(os.path.join(rig.out, 'power_summary.csv'), 'w', newline='') as f:
-        w = csv.writer(f); w.writerow(['vpp_set', 'vrms_box', 'p_plus_V', 'p_minus_V', 'ss_vpp_V', 'd_mm'])
-        for r in rows: w.writerow(list(r) + [f'{d:.2f}'])
+# ------------------------------------------------ 1D lines ------------------------------------------------
+def _line(motor, axis, offsets, sign, n, t_trig, folder, name, pos_mm, save_raw):
+    """Measure at each offset (motor steps from the starting point, increasing) along one axis.
+    sign flips the motor direction (DEPTH_SIGN for depth). Stage is left at the last offset.
+    Saves <name>.npz (pos_mm, amp, ptp; amp/ptp are V, one column per shot) every 25 points."""
+    amp = np.zeros((len(offsets), n)); ptp = np.zeros_like(amp); here = 0; t0 = time.time()
+    for i, off in enumerate(offsets):
+        d = [0, 0, 0]; d[axis] = int(sign * (off - here))
+        if d[axis]: motor.move(*d)
+        here = off
+        for k, (v, t) in enumerate(fire_and_read(n)):
+            amp[i, k] = a480_of(v, t, t_trig); ptp[i, k] = np.ptp(v)
+            if save_raw:
+                np.save(os.path.join(folder, 'raw', f'{name}_{i:04d}_s{k}.npy'), np.vstack([t, v]).astype(np.float32))
+        if i % 25 == 0 or i == len(offsets) - 1:
+            np.savez(os.path.join(folder, f'{name}.npz'), pos_mm=pos_mm[:i + 1], amp=amp[:i + 1], ptp=ptp[:i + 1])
+            eta = (time.time() - t0) / (i + 1) * (len(offsets) - i - 1) / 60
+            print(f'  {name}: {i + 1}/{len(offsets)}  pos {pos_mm[i]:+7.2f} mm  {amp[i].mean() * 1e3:6.1f} mV  ~{eta:.0f} min left')
+    return amp
 
 
-def mode_field(rig):
-    print(f'\nFIELD MAP {rig.tx}: hydrophone ~on axis; you will be asked the current distance.')
-    rig.set_reference(ask_float('Current distance from face (mm)', D_NEARFIELD_MM))
-    set_level(rig, FIELD_VPP)
-    print('Centring...'); rig.centre()
-    dpk = rig.axial_max(); rig.centre(span=1.5)
-    l1c, l2c, _ = rig.pos()
-    # 1) axial line, far -> near
-    ds = sorted(set(frange(*AXIAL_NEAR) + frange(*AXIAL_FAR)), reverse=True)
-    print(f'\nAxial line: {len(ds)} points, {ds[-1]} -> {ds[0]} mm')
-    for i, d in enumerate(ds):
-        rig.goto(lat1=l1c, lat2=l2c, d=d); r = rig.shoot('axial')
-        if i % 10 == 0: print('   ' + report(f'd {d:.1f}', r))
-    # 2) lateral lines
-    for depth in LAT_DEPTHS_MM:
-        d = dpk if depth == 'peak' else float(depth)
-        for k, ax in enumerate(LATERAL_AXES):
-            xs = frange(-LAT_SPAN_MM, LAT_SPAN_MM, LAT_STEP_MM)
-            print(f'\nLateral {ax} at d {d:.1f} mm: {len(xs)} points')
-            rig.goto(lat1=l1c, lat2=l2c, d=d)
-            for x in xs:
-                rig.goto(**({'lat1': l1c + x} if k == 0 else {'lat2': l2c + x}))
-                rig.shoot(f'lat_{ax}_d{d:.1f}')
-            rig.goto(lat1=l1c, lat2=l2c)
-    # 3) optional plane (axial x first lateral axis), snake raster
-    if PLANE['enabled']:
-        dsp = frange(*PLANE['axial'])[::-1]
-        xs = frange(-PLANE['lateral_span'], PLANE['lateral_span'], PLANE['lateral_step'])
-        n = len(dsp) * len(xs)
-        if input(f'\nPlane: {n} points (~{n*N_REPEATS*1.2/60 + n*2.5/60:.0f} min). Run? [y/N] ').lower() == 'y':
-            for j, d in enumerate(dsp):
-                rig.goto(lat1=l1c, d=d)
-                for x in (xs if j % 2 == 0 else xs[::-1]):
-                    rig.goto(lat1=l1c + x); rig.shoot('plane')
-                print(f'   plane row d {d:.1f} mm done ({j+1}/{len(dsp)})')
-    rig.goto(lat1=l1c, lat2=l2c, d=dpk)
-    print(f'\nDone. Last axial max {dpk:.1f} mm. Data in {rig.out}')
+def record_1D_lines(motor, vpp, current_mm, tx='T6', n=2, lat_depth_mm=17.5, lat_span=15,
+                    ax_start_mm=3, ax_stop_mm=60, save_raw=True, water=''):
+    """Adam's 1D lines at 8x Nyquist (19 steps = 0.098 mm). Start: hydrophone CENTRED (find_center_fast),
+    at current_mm from the face (read from the scope burst start: (us - 0.45) x 1.487).
+      1) move to lat_depth_mm; y line +/-lat_span, back to centre; z line +/-lat_span, back to centre
+      2) move to ax_start_mm; axial line straight back to ax_stop_mm (stage is left there)
+    Files in <tx>/<vpp>Vpp_1Dlines: y_line.npz, z_line.npz, axial_line.npz, params.json (+ raw/)."""
+    for d in (lat_depth_mm, ax_start_mm):
+        if d < MIN_MM: raise ValueError(f'{d} mm is closer than MIN_MM = {MIN_MM} mm')
+    folder = os.path.join(tx, f'{vpp:g}Vpp_1Dlines'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+    S = STEP_1D; dx = S / STEPS_PER_MM
+    m_lat = int(round(lat_span / dx)); m_ax = int(round((ax_stop_mm - ax_start_mm) / dx))
+    npts = 2 * (2 * m_lat + 1) + m_ax + 1
+    save_params(folder, scan='1D lines', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S, step_mm=dx,
+                step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, start_mm=current_mm,
+                lateral_depth_mm=lat_depth_mm, lateral_span_mm=lat_span, axial_start_mm=ax_start_mm,
+                axial_stop_mm=ax_stop_mm, points=npts, water=water)
+    print(f'1D lines: step {dx:.3f} mm (lambda/{LAM_MM / dx:.0f}, {NYQ_MM / dx:.1f}x Nyquist), {npts} points')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    cur = current_mm
+
+    # 1) lateral lines at lat_depth_mm
+    motor.move(DEPTH_SIGN * int(round((lat_depth_mm - cur) * STEPS_PER_MM)), 0, 0); cur = lat_depth_mm
+    offs = np.arange(-m_lat, m_lat + 1) * S
+    for axis, name in ((1, 'y_line'), (2, 'z_line')):
+        _line(motor, axis, offs, 1, n, t_trig, folder, name, offs / STEPS_PER_MM, save_raw)
+        d = [0, 0, 0]; d[axis] = int(-offs[-1]); motor.move(*d)          # back to centre
+
+    # 2) axial line from ax_start_mm straight back
+    motor.move(DEPTH_SIGN * int(round((ax_start_mm - cur) * STEPS_PER_MM)), 0, 0); cur = ax_start_mm
+    offs = np.arange(0, m_ax + 1) * S
+    _line(motor, 0, offs, DEPTH_SIGN, n, t_trig, folder, 'axial_line', ax_start_mm + offs / STEPS_PER_MM, save_raw)
+    print(f'1D lines saved in {folder}  (stage now at ~{ax_start_mm + offs[-1] / STEPS_PER_MM:.1f} mm, on axis)')
+
+def record_lateral_lines(motor, vpp, current_mm, tx='T6', n=2, lat_span=15, save_raw=True, water=''):
+    """y and z 1D lines through the current (centred) point at 8x Nyquist (19 steps = 0.098 mm).
+    NO depth (x) moves - usable while the x motor is broken. Stage returns to the centre after each line.
+    Files in <tx>/<vpp>Vpp_lateral_<depth>mm: y_line.npz, z_line.npz, params.json (+ raw/)."""
+    folder = os.path.join(tx, f'{vpp:g}Vpp_lateral_{current_mm:g}mm'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+    S = STEP_1D; dx = S / STEPS_PER_MM; m_lat = int(round(lat_span / dx))
+    offs = np.arange(-m_lat, m_lat + 1) * S
+    save_params(folder, scan='lateral 1D lines (y, z)', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S, step_mm=dx,
+                step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, depth_mm=current_mm,
+                lateral_span_mm=lat_span, points=2 * len(offs), water=water)
+    print(f'lateral lines at {current_mm} mm: step {dx:.3f} mm ({NYQ_MM / dx:.1f}x Nyquist), {2 * len(offs)} points')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    for axis, name in ((1, 'y_line'), (2, 'z_line')):
+        _line(motor, axis, offs, 1, n, t_trig, folder, name, offs / STEPS_PER_MM, save_raw)
+        d = [0, 0, 0]; d[axis] = int(-offs[-1]); motor.move(*d)          # back to centre
+    print('lateral lines saved in', folder)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('mode', choices=['jog', 'power', 'field'])
-    ap.add_argument('--tx', required=True)
-    a = ap.parse_args()
-    if not CONFIG_CHECKED and a.mode != 'jog':
-        sys.exit('Fill in the CONFIG block (axes, AXIAL_AWAY_SIGN, STEPS_PER_MM, SCOPE_IP) and set CONFIG_CHECKED = True.')
-    if not CONFIG_CHECKED:
-        print('WARNING: CONFIG not confirmed - moves use STEPS_PER_MM =', STEPS_PER_MM, '- keep moves small.')
-    rig = Rig(a.tx, a.mode)
-    try:
-        {'jog': mode_jog, 'power': mode_power, 'field': mode_field}[a.mode](rig)
-    except KeyboardInterrupt:
-        print('\nStopped by user. Data saved so far is in', rig.out)
-    finally:
-        rig.close()
+# ------------------------------------------------ fine 2D map ------------------------------------------------
+def record_2D_map_fine(motor, vpp, current_mm, tx='T6', n=2, start_mm=5, stop_mm=50, lat_span=10,
+                       save_raw=False, water=''):
+    """Depth x lateral (y) map at 2x Nyquist (75 steps = 0.387 mm), ~117 x 53 = 6,200 points (~3.5 h FastMotor).
+    Start: hydrophone CENTRED at current_mm from the face. It moves to start_mm, then:
+      once: y -> -lat_span;  each row: sweep y to +lat_span, back to -lat_span, save, step one STEP away from face.
+    amp_map is A480 (V) [depth, lateral, shot]; depths are TRUE distance from the face (mm).
+    save_raw=True keeps every waveform (~1 GB) - off by default."""
+    if start_mm < MIN_MM: raise ValueError(f'start_mm closer than MIN_MM = {MIN_MM} mm')
+    folder = os.path.join(tx, f'{vpp:g}Vpp_2Dmap_fine'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+    S = STEP_2D; dx = S / STEPS_PER_MM
+    n_lat = int(round(lat_span / dx)); n_rows = int(round((stop_mm - start_mm) / dx)) + 1
+    depths = start_mm + np.arange(n_rows) * dx
+    laterals = np.arange(-n_lat, n_lat + 1) * dx
+    amp_map = np.zeros((n_rows, len(laterals), n)); ptp_map = np.zeros_like(amp_map)
+    np.save(os.path.join(folder, f'{tx}_depths.npy'), depths)              # saved up front this time
+    np.save(os.path.join(folder, f'{tx}_laterals.npy'), laterals)
+    save_params(folder, scan='2D map depth x y', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S, step_mm=dx,
+                step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, start_mm=start_mm, stop_mm=float(depths[-1]),
+                lateral_span_mm=float(laterals[-1]), rows=n_rows, cols=len(laterals), points=amp_map[..., 0].size,
+                water=water)
+    print(f'2D map: {n_rows} x {len(laterals)} = {n_rows * len(laterals)} points, step {dx:.3f} mm '
+          f'(lambda/{LAM_MM / dx:.0f}, {NYQ_MM / dx:.1f}x Nyquist)')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+
+    motor.move(DEPTH_SIGN * int(round((start_mm - current_mm) * STEPS_PER_MM)), 0, 0)   # to the first row
+    motor.move(0, -n_lat * S, 0)                                                         # centre -> left edge
+    t0 = time.time()
+    for i in range(n_rows):
+        if i: motor.move(DEPTH_SIGN * S, 0, 0)                                           # one step away from face
+        for j in range(len(laterals)):
+            if j: motor.move(0, S, 0)                                                    # one step right
+            for k, (v, t) in enumerate(fire_and_read(n)):
+                amp_map[i, j, k] = a480_of(v, t, t_trig); ptp_map[i, j, k] = np.ptp(v)
+                if save_raw:
+                    np.save(os.path.join(folder, 'raw', f'{tx}_d{i:03d}_l{j:02d}_s{k}.npy'),
+                            np.vstack([t, v]).astype(np.float32))
+        motor.move(0, -2 * n_lat * S, 0)                                                 # right edge -> left edge
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map)
+        np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        eta = (time.time() - t0) / (i + 1) * (n_rows - i - 1) / 60
+        print(f'row {i + 1}/{n_rows}: {depths[i]:.2f} mm, peak {amp_map[i].mean(axis=1).max() * 1e3:.1f} mV, ~{eta:.0f} min left')
+    motor.move(0, n_lat * S, 0)                                                          # back to the axis
+    print('2D map saved in', folder)
+
+
+
+
+def record_axial_line(motor, vpp, current_mm, tx='T6', n=2, start_mm=1, stop_mm=60, save_raw=True,
+                      water='', recentre_from=None, min_mm=0.5):
+    """Axial line only, at 8x Nyquist (19 steps = 0.098 mm), start_mm -> stop_mm (stage left at stop_mm).
+    recentre_from: folder holding y_line.npz / z_line.npz measured from the SAME centre ->
+    first moves y and z to the (smoothed) PEAKS of those profiles, so the line runs through the beam maximum.
+    Files in <tx>/<vpp>Vpp_axial_<start>-<stop>mm: axial_line.npz, params.json (+ raw/)."""
+    if start_mm < min_mm: raise ValueError(f'start_mm closer than {min_mm} mm')
+    folder = os.path.join(tx, f'{vpp:g}Vpp_axial_{start_mm:g}-{stop_mm:g}mm'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+
+    shift = {}
+    if recentre_from:                                                    # move to the lateral-profile peaks
+        for axis, name in ((1, 'y_line'), (2, 'z_line')):
+            d = np.load(os.path.join(recentre_from, f'{name}.npz'))
+            p = np.convolve(d['amp'].mean(axis=1), np.ones(11) / 11, 'same')   # ~1 mm smoothing
+            shift[name[0]] = float(d['pos_mm'][int(np.argmax(p[5:-5])) + 5])
+            pre = int(round(1.0 * STEPS_PER_MM)); st = int(round(shift[name[0]] * STEPS_PER_MM))
+            mv = [0, 0, 0]; mv[axis] = st - pre; motor.move(*mv)            # anti-backlash: overshoot, then
+            mv = [0, 0, 0]; mv[axis] = pre; motor.move(*mv)                 # approach from the scan direction
+        print(f'moved to lateral peaks: y {shift["y"]:+.2f} mm, z {shift["z"]:+.2f} mm')
+
+    S = STEP_1D; dx = S / STEPS_PER_MM; m_ax = int(round((stop_mm - start_mm) / dx))
+    save_params(folder, scan='axial line', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S, step_mm=dx,
+                step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, axial_start_mm=start_mm, axial_stop_mm=stop_mm,
+                lateral_offset_mm=shift, points=m_ax + 1, water=water)
+    print(f'axial line {start_mm} -> {stop_mm} mm: step {dx:.3f} mm, {m_ax + 1} points')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    motor.move(DEPTH_SIGN * int(round((start_mm - current_mm) * STEPS_PER_MM)), 0, 0)   # to the start, near the face
+    offs = np.arange(0, m_ax + 1) * S
+    _line(motor, 0, offs, DEPTH_SIGN, n, t_trig, folder, 'axial_line', start_mm + offs / STEPS_PER_MM, save_raw)
+    print(f'axial line saved in {folder}  (stage now at ~{stop_mm} mm)')
+
+
+
+# ---------------------------- Dec 1 --------------------------------------
+def record_2D_map_fine_z(motor, vpp, current_mm, tx='T6', n=2, start_mm=5, stop_mm=50, lat_span=10,
+                         save_raw=False, water=''):
+    """Same as record_2D_map_fine, but the lateral axis is z (vertical) instead of y.
+    Start: hydrophone CENTRED at current_mm. Folder <tx>/<vpp>Vpp_2Dmap_fine_z, amp_map is A480 (V) [depth, z, shot].
+    Returns the depth of the last row (the stage is left there, back on axis)."""
+    if start_mm < MIN_MM: raise ValueError(f'start_mm closer than MIN_MM = {MIN_MM} mm')
+    folder = os.path.join(tx, f'{vpp:g}Vpp_2Dmap_fine_z'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+    S = STEP_2D; dx = S / STEPS_PER_MM
+    n_lat = int(round(lat_span / dx)); n_rows = int(round((stop_mm - start_mm) / dx)) + 1
+    depths = start_mm + np.arange(n_rows) * dx
+    laterals = np.arange(-n_lat, n_lat + 1) * dx
+    amp_map = np.zeros((n_rows, len(laterals), n)); ptp_map = np.zeros_like(amp_map)
+    np.save(os.path.join(folder, f'{tx}_depths.npy'), depths)
+    np.save(os.path.join(folder, f'{tx}_laterals.npy'), laterals)
+    save_params(folder, scan='2D map depth x z (vertical)', tx=tx, vpp=vpp, shots_per_point=n, step_steps=S,
+                step_mm=dx, step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, start_mm=start_mm,
+                stop_mm=float(depths[-1]), lateral_span_mm=float(laterals[-1]), rows=n_rows, cols=len(laterals),
+                points=amp_map[..., 0].size, water=water)
+    print(f'2D map (depth x z): {n_rows} x {len(laterals)} = {n_rows * len(laterals)} points, step {dx:.3f} mm')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+
+    motor.move(DEPTH_SIGN * int(round((start_mm - current_mm) * STEPS_PER_MM)), 0, 0)   # to the first row
+    motor.move(0, 0, -n_lat * S)                                                         # centre -> bottom edge
+    t0 = time.time()
+    for i in range(n_rows):
+        if i: motor.move(DEPTH_SIGN * S, 0, 0)                                           # one step away from face
+        for j in range(len(laterals)):
+            if j: motor.move(0, 0, S)                                                    # one step up in z
+            for k, (v, t) in enumerate(fire_and_read(n)):
+                amp_map[i, j, k] = a480_of(v, t, t_trig); ptp_map[i, j, k] = np.ptp(v)
+                if save_raw:
+                    np.save(os.path.join(folder, 'raw', f'{tx}_d{i:03d}_z{j:02d}_s{k}.npy'),
+                            np.vstack([t, v]).astype(np.float32))
+        motor.move(0, 0, -2 * n_lat * S)                                                 # top edge -> bottom edge
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map)
+        np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        eta = (time.time() - t0) / (i + 1) * (n_rows - i - 1) / 60
+        print(f'row {i + 1}/{n_rows}: {depths[i]:.2f} mm, peak {amp_map[i].mean(axis=1).max() * 1e3:.1f} mV, ~{eta:.0f} min left')
+    motor.move(0, 0, n_lat * S)                                                          # back to the axis
+    print('2D map (z) saved in', folder)
+    return float(depths[-1])
+
+
+# ------------------------------------------------ YZ cross-section (add-on, Dec 1) ------------------------------------------------
+def record_yz_fine(motor, vpp, depth_mm, tx='T6', n=2, lat_span=10, save_raw=False, water=''):
+    """y x z cross-section at one depth, 2x Nyquist (75 steps = 0.387 mm), 53 x 53 = 2,809 points (~80 min).
+    Start: hydrophone CENTRED at depth_mm. x never moves - depth_mm is only the label.
+    Raster: centre -> (-span, -span) corner; each z row sweeps y to +span and back, then steps z. Ends on centre.
+    amp_map is A480 (V) [z, y, shot]."""
+    folder = os.path.join(tx, f'{vpp:g}Vpp_YZ_{depth_mm:g}mm'); os.makedirs(folder, exist_ok=True)
+    if save_raw: os.makedirs(os.path.join(folder, 'raw'), exist_ok=True)
+    S = STEP_2D; dx = S / STEPS_PER_MM
+    n_lat = int(round(lat_span / dx)); lat = np.arange(-n_lat, n_lat + 1) * dx
+    amp_map = np.zeros((len(lat), len(lat), n)); ptp_map = np.zeros_like(amp_map)
+    np.save(os.path.join(folder, f'{tx}_laterals.npy'), lat)
+    save_params(folder, scan='YZ cross-section', tx=tx, vpp=vpp, depth_mm=depth_mm, shots_per_point=n, step_steps=S,
+                step_mm=dx, step_over_lambda=dx / LAM_MM, x_nyquist=NYQ_MM / dx, lateral_span_mm=float(lat[-1]),
+                rows=len(lat), cols=len(lat), points=len(lat) ** 2, water=water)
+    print(f'YZ map at {depth_mm:g} mm: {len(lat)} x {len(lat)} = {len(lat) ** 2} points, step {dx:.3f} mm')
+    t_trig = -float(scope.query('WFMO:XZE?'))
+
+    motor.move(0, -n_lat * S, -n_lat * S)                                                # centre -> corner
+    t0 = time.time()
+    for i in range(len(lat)):                                                            # z rows
+        if i: motor.move(0, 0, S)
+        for j in range(len(lat)):                                                        # y across
+            if j: motor.move(0, S, 0)
+            for k, (v, t) in enumerate(fire_and_read(n)):
+                amp_map[i, j, k] = a480_of(v, t, t_trig); ptp_map[i, j, k] = np.ptp(v)
+                if save_raw:
+                    np.save(os.path.join(folder, 'raw', f'{tx}_z{i:02d}_y{j:02d}_s{k}.npy'),
+                            np.vstack([t, v]).astype(np.float32))
+        motor.move(0, -2 * n_lat * S, 0)                                                 # y back to the left edge
+        np.save(os.path.join(folder, f'{tx}_amp_map.npy'), amp_map)
+        np.save(os.path.join(folder, f'{tx}_ptp_map.npy'), ptp_map)
+        eta = (time.time() - t0) / (i + 1) * (len(lat) - i - 1) / 60
+        print(f'row {i + 1}/{len(lat)}: z {lat[i]:+.2f} mm, peak {amp_map[i].mean(axis=1).max() * 1e3:.1f} mV, ~{eta:.0f} min left')
+    motor.move(0, n_lat * S, -n_lat * S)                                                 # back to centre
+    print('YZ map saved in', folder)
+
 
 
 if __name__ == '__main__':
-    main()
+    #motor = Motor(com_port=MOTOR_PORT, baudrate=9600, step_size=1, speed=1)
+    # for the power sweep:
+    # find center first 
+    #find_center(motor, ser, iterations=1)
+    #for vpp in np.arange(1, 5.01, 0.5):                       # added - step through the levels
+    #    if input(f'\nset generator to {vpp:g} Vpp, then Enter (q = stop): ').strip().lower() == 'q':
+    #        break
+    #    record(vpp, n=20, tx='T4_2')
+    #record_2D_map(5, 3, 'T4_map_2')
+    #record_cross_section(5, 3, 'T4_crosssection')
+
+    # ---------------------------------------- Nov 28 workflow ----------------------------------------
+    fm = FastMotor(MOTOR_PORT)                              # use INSTEAD of Motor (same COM port - don't use both)
+    # place hydrophone by eye ~35 mm, roughly on axis (burst ~23.5 us after trigger)
+    #check_alignment(fm, current_mm=35, near_mm=12, span=12)         # must say ALIGNED; leaves you centred at 12 mm
+    #focus = find_focus(fm, current_mm=12)                   # 12 -> 30 mm, parks on the axial peak
+    #find_center_fast(fm, span=12)                           # re-centre at the focus
+    #print('motor position (steps x, y, z):', fm.location(), '| focus depth:', focus, 'mm')
+    #focus =17.5
+    #record_1D_lines(fm, 3, current_mm=focus, lat_depth_mm=focus, ax_start_mm=5, tx='T6', water='20.97 C, 1.75 mg/L O2')
+    #record_2D_map_fine(fm, 3, current_mm=60, start_mm=2, stop_mm=50, lat_span=12, tx='T6', water='20.97 C, 1.75 mg/L O2')
+    #record_2D_map_fine(fm, 3, current_mm=60, tx='T6', water='21.5 C, 2.6 mg/L') # ~3.5 h
+    #fm.close()
+    #record_axial_line(fm, 3, current_mm=60, start_mm=1, tx='T6', recentre_from=os.path.join('T6', '3Vpp_1Dlines'), water='20.97 C, 1.75 mg/L O2')
+
+    here, focus = 50.0, 22.9
+    W = '21.91 C, 2.27 mg/L O2'
+    fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)
+    find_center_fast(fm, span=12)
+    here = record_2D_map_fine_z(fm, 3, current_mm=focus, start_mm=9.5, stop_mm=50, lat_span=12,
+                                    tx='T6', water=W)
+    #fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)
+    #find_center_fast(fm, span=12)
+    #record_yz_fine(fm, 3, depth_mm=focus, tx='T6', lat_span=10, water=W)
+    
+    fm.close()
 
 
 
+#1.77 20.93
 
-"""
+#2.27 21.91
+
+    

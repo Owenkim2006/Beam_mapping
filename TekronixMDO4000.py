@@ -35,7 +35,7 @@ def take_mesurment(ip='172.16.43.175', debug=False) -> (np.array, np.array):
 
     data = ((np.array(data, np.float32) - yof) * ymu) + yzero  # acquire voltage data in numpy.array
     t = ((np.arange(data.shape[0])) * xincr) # convert sample numbers into time stamps
-
+    scope.close()
     return data, t
 
 def exp_to_csv(data, t) -> None:
