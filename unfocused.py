@@ -7,9 +7,9 @@ from xyz_positioner import Motor
 
 #document this - go through and make the edits for a 2D map
 
-PORT = 'COM4'            # trigger Arduino on THIS PC
+PORT = 'COM7'            # trigger Arduino on THIS PC com7 on verasonics
 SCOPE_IP = '172.16.43.220'  # check on the scope: Utility -> I/O
-MOTOR_PORT = 'COM3'      # added - motor Arduino on THIS PC
+MOTOR_PORT = 'COM8'      # added - motor Arduino on THIS PC com8 on verasonics
 
 STEPS_PER_MM = 194       # added - measured: 8000 steps = 41.3 mm
 DEPTH_AXIS = 0           # added - x = depth
@@ -659,6 +659,35 @@ def record_2D_map_fine_z_serp(motor, vpp, current_mm, tx='T6', n=2, start_mm=9.5
     return here
 
 
+def register_depth(motor, span_mm=14.0, step_mm=0.25, n=2, ref_folder=os.path.join('T6', '3Vpp_2Dmap_fine'),
+                   win=(11, 21)):
+    """Re-establish the RECORDED depth scale when the stage position is unknown.
+    Start: CENTRED on the beam, placed by eye ~28-30 mm from the face. Moves span_mm toward the face in one move,
+    then steps back AWAY (same direction as the map rows, so backlash matches) through the near-field dip, and
+    matches that dip to the dip in the saved y map. Stage ends where it started. Returns its recorded depth."""
+    a = np.load(os.path.join(ref_folder, 'T6_amp_map.npy')).mean(axis=2)            # reference: y map on-axis dip
+    d = np.load(os.path.join(ref_folder, 'T6_depths.npy'))
+    done = a.any(axis=1); a, d = a[done], d[done]
+    j0 = int(np.argmax(a[len(d) // 3:].mean(axis=0)))
+    axp = np.convolve(a[:, max(j0 - 1, 0):j0 + 2].mean(axis=1), np.ones(3) / 3, 'same')
+    m = (d >= win[0]) & (d <= win[1]); ref = float(d[m][np.argmin(axp[m])])
+    print(f'reference dip in the y map: recorded {ref:.2f} mm')
+
+    t_trig = -float(scope.query('WFMO:XZE?'))
+    s = int(round(step_mm * STEPS_PER_MM)); k = int(round(span_mm / step_mm))
+    motor.move(-DEPTH_SIGN * k * s, 0, 0)                                              # toward the face, once
+    amps = []
+    for i in range(k + 1):
+        if i: motor.move(DEPTH_SIGN * s, 0, 0)                                          # step back away
+        amps.append(np.mean([a480_of(v, t, t_trig) for v, t in fire_and_read(n)]))
+        print(f'  {-span_mm + i * s / STEPS_PER_MM:+6.2f} mm: {amps[-1] * 1e3:6.1f} mV')
+    sm = np.convolve(amps, np.ones(3) / 3, 'same'); i_min = int(np.argmin(sm[1:-1])) + 1
+    here = ref + (k - i_min) * s / STEPS_PER_MM
+    print(f'DIP at {-span_mm + i_min * s / STEPS_PER_MM:+.2f} mm from the start = recorded {ref:.2f} mm '
+          f'-> stage is at recorded {here:.2f} mm'
+          + ('   <-- dip at the edge of the scan: place further out and run again' if i_min in (1, k - 1) else ''))
+    return here
+
 
 if __name__ == '__main__':
     #motor = Motor(com_port=MOTOR_PORT, baudrate=9600, step_size=1, speed=1)
@@ -721,7 +750,7 @@ if __name__ == '__main__':
 
     # run this first thing tomorrow
     try:
-        W = '<temp> C, <O2> mg/L O2'                                    # <- today's water
+        W = '21.68 C, 2.26 mg/L O2'                                     # <- today's water
         here = 8.3                                                      # at the hard stop = recorded 8.3 (same as the y map)
         fm.move(DEPTH_SIGN * int(round((25.0 - here) * STEPS_PER_MM)), 0, 0)   # away from the face to ~the focus
         centre_line(fm, 2, span=25, step_mm=2.0)                        # z may be anywhere: wide, coarse
@@ -735,6 +764,8 @@ if __name__ == '__main__':
         print('ended at', here, 'mm')
     finally:
         fm.close()
+
+
 #1.77 20.93
 
 #2.27 21.91

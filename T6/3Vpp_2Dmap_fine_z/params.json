@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-02T11:29:22",
+  "f0_Hz": 480000.0,
+  "c_m_per_s": 1487,
+  "wavelength_mm": 3.0979,
+  "nyquist_step_mm": 0.7745,
+  "steps_per_mm": 194,
+  "scan": "2D map depth x z (vertical), serpentine",
+  "tx": "T6",
+  "vpp": 3,
+  "shots_per_point": 2,
+  "step_steps": 75,
+  "step_mm": 0.3865979381443299,
+  "step_over_lambda": 0.12479287848640104,
+  "x_nyquist": 2.0033194444444447,
+  "start_mm": 10,
+  "stop_mm": 49.81958762886598,
+  "lateral_span_mm": 11.984536082474227,
+  "rows": 104,
+  "cols": 63,
+  "points": 6552,
+  "water": "21.68 C, 2.26 mg/L O2"
+}
