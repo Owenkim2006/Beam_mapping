@@ -721,19 +721,20 @@ if __name__ == '__main__':
 
     # run this first thing tomorrow
     try:
-        W = '21.91 C, 2.27 mg/L O2'                                    # <- update if re-measured
-        here, focus = 30.76, 25.0                                      # row 56 (recorded) / the focus
-        fm.move(DEPTH_SIGN * int(round((focus - here) * STEPS_PER_MM)), 0, 0)   # to the focus (toward the face, safe)
-        centre_line(fm, 2, span=25, step_mm=2.0)                       # z is lost: very wide, coarse
-        find_center_fast(fm, span=12)                                  # then y, z, y properly
-        here = record_2D_map_fine_z_serp(fm, 3, current_mm=focus, start_mm=9.5, stop_mm=50, lat_span=12,
+        W = '<temp> C, <O2> mg/L O2'                                    # <- today's water
+        here = 8.3                                                      # at the hard stop = recorded 8.3 (same as the y map)
+        fm.move(DEPTH_SIGN * int(round((25.0 - here) * STEPS_PER_MM)), 0, 0)   # away from the face to ~the focus
+        centre_line(fm, 2, span=25, step_mm=2.0)                        # z may be anywhere: wide, coarse
+        find_center_fast(fm, span=12)                                   # y, z, y
+        fm.move(DEPTH_SIGN * int(round((18 - 25.0) * STEPS_PER_MM)), 0, 0)     # back to 18 to start the search
+        focus = find_focus(fm, current_mm=18, stop_mm=32)               # 18 -> 32, parks on the max
+        find_center_fast(fm, span=12)                                   # re-centre at the focus
+        print('focus (recorded):', focus, 'mm')
+        here = record_2D_map_fine_z_serp(fm, 3, current_mm=focus, start_mm=10, stop_mm=50, lat_span=12,
                                          tx='T6', water=W, focus_mm=focus)
         print('ended at', here, 'mm')
     finally:
         fm.close()
-
-
-
 #1.77 20.93
 
 #2.27 21.91
