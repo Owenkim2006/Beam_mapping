@@ -2,12 +2,13 @@ r"""
 array_scan.py - 2D pressure map of the six_B array, driven by the Verasonics.
 
 What it does (one run):
-  1. You place the hydrophone at the START: just in front of the holder (the closest it is allowed to get),
-     roughly in the middle of the holder by eye. The scan never goes closer than this point.
-  2. It steps back FOCUS_GUESS mm, centres on the beam in y and z, finds the focus along the axis and
-     re-centres there (the focus is only ~2.3 mm wide, so the map must pass exactly through it in z).
-  3. It returns to the START depth, now on the beam axis, and maps: each row sweeps y across +/-LAT_SPAN mm,
-     then steps one row AWAY from the array, until DEPTH_LEN mm.
+  1. You place the hydrophone at the START: in front of the centre element, centred by eye in y and z
+     (the closest it is allowed to get). Nothing ever goes closer than this point.
+  2. CENTRE_FIRST = True (default): steps out to FOCUS_GUESS, centres on the beam in y and z, searches depth for
+     the focus, re-centres there, then PAUSES so you can set the CH1 V/div on the focus burst. Then it goes back
+     to the start depth (x only - y and z stay at the focus) and maps the y-depth plane THROUGH the focus.
+     CENTRE_FIRST = False: maps straight away from here, at the needle's current z (by eye).
+  3. The map: each row sweeps y from -LAT_NEG to +LAT_SPAN mm, then steps one row AWAY from the array.
 The on-axis (1D axial) and lateral-at-focus (1D lateral) profiles are taken from this map by plot_array_map.py.
 
 Capture at every point: move (returns when done) -> SETTLE -> arm the scope for ONE acquisition -> the next
@@ -16,9 +17,9 @@ No trigger Arduino. The scope is put back to normal free-run at the end.
 
 Before running:
   - Verasonics: VSX firing the pattern in APOD (e.g. filename = 'FUS_array_111111'; VSX); HV below = the VSX slider
-  - scope: CH1 hydrophone (50 ohm, DC, 20 MHz BW), CH2 Trig Out; trigger CH2 rising ~1.5 V, Normal
-  - nothing in front of the holder within +/-LAT_SPAN of the start point (the first row sweeps there)
-Run (PowerShell):  python array_scan.py
+  - scope: CH1 hydrophone (50 ohm, DC, 20 MHz BW), CH2 Trig Out (idles high, pulses LOW); trigger CH2 falling ~1.5 V, Normal
+  - nothing within +/-LAT_SPAN of the start point (the first row sweeps there) - the bowl curves toward the needle
+Run (PowerShell):  python check_array_run.py   (checks everything)   then   python array_scan.py
 Data:  <TX>/HV<hv>_<apod>_2Dmap_<y|z>/   (amp map, depths, laterals, params.json)
 """
 import numpy as np, time, os, json, datetime, serial, pyvisa
@@ -29,32 +30,40 @@ try:                                            # keep the PC awake while this s
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
 except Exception:
     pass
-
 # ------------------------------------------------ settings ------------------------------------------------
 TX           = 'ARRAY_sixB'                     # top folder for all array data
-HV           = 1.6                              # Verasonics high voltage (V) - same as the VSX slider
+HV           = 11.4                              # Verasonics high voltage (V) - same as the VSX slider
 APOD         = '111111'                         # pattern loaded in VSX (1 = element on)
-PRF          = 20                               # bursts per second - as in SetUpFUS_custom_array.m
-WATER        = '21.9 C, 2.3 mg/L O2'            # temperature / O2 - update each session
+PRF          = 5                                # bursts per second actually reached (returnToMatlab each burst -> ~5 Hz)
+WATER        = '22.58 C, 2.63 mg/L O2'            # temperature / O2 - update each session
 
-START_MM     = 0.0                              # distance of the start point from the CENTRE element face (mm), if
-                                                #   you know it - only a label (0 = depths measured from the start)
-FOCUS_GUESS  = 14.0                             # mm from the start to where you expect the focus (six_B: focus 32 mm
-                                                #   from the centre face; the holder front is ~17-20 mm from it)
+START_MM     = 14.1                             # MEASURE: distance of the start point (needle now) from the CENTRE element
+                                                #   face (mm). Sets the focus guess and the plot's depth axis.
+FOCUS_MM     = 32.0                             # six_B design focus, mm from the centre element face
+FOCUS_GUESS  = FOCUS_MM - START_MM               # mm from the start to the expected focus (search -15 / +7 around it,
+                                                #   never closer than 1 mm from the start)
 DEPTH_LEN    = 35.0                             # map length, from the start, away from the array (mm)
-LAT_SPAN     = 20.0                             # map half-width around the beam axis (mm)
+LAT_SPAN     = 20.0                             # map extent on the +y side of the beam axis (mm): ring reaches ~31 mm
+LAT_NEG      = 20.0                             # map extent on the -y side (mm). Set smaller if the stage runs out of travel
+                                                #   on -y (measured free travel from the axis minus ~3 mm margin)
 MAP_AXIS     = 'y'                              # 'y' = horizontal map, 'z' = vertical map
 N_SHOTS      = 2                                # bursts averaged per point
+CENTRE_FIRST = False                             # True = find the focus first (centre y/z, search depth, re-centre), then map
+                                                #   the plane THROUGH the focus. False = map from right here.
+PRE_BACK_MM  = 20.0                              # with CENTRE_FIRST = False: first move this far TOWARD the array, x only
+                                                #   (y, z untouched), and start the map there. Use it after find_array_focus.py
+                                                #   has parked the needle on the focus. 0 = no move.
+RUN_TAG      = 'fine'                           # added to the folder name so earlier maps are never overwritten
 RESUME       = False                            # True = continue a stopped map (see the bottom of this file)
 
 SCOPE_IP     = '172.16.43.220'
-MOTOR_PORT   = 'COM3'
+MOTOR_PORT   = 'COM8'
 STEPS_PER_MM = 194                              # measured: 8000 steps = 41.3 mm
 DEPTH_SIGN   = +1                               # +x moves AWAY from the array
 SENS         = 169.1                            # hydrophone sensitivity (mV/MPa)
 F0, C_WATER  = 480e3, 1487                      # drive frequency (Hz), speed of sound (m/s, ~21 C)
 LAM_MM       = C_WATER / F0 * 1e3               # 3.098 mm
-STEP         = 75                               # map step: 75 steps = 0.387 mm (lambda/8, 2x Nyquist)
+STEP         = 75                               # map step: 150 = 0.773 mm (lambda/4, quick look); 75 = 0.387 mm (lambda/8, fine)
 SETTLE       = 0.3                              # s after each move before capturing (stage / hydrophone at rest)
 ARM_TIMEOUT  = max(1.0, 5 / PRF)                # s to wait for a trigger after arming before calling it a fault
 # ----------------------------------------------------------------------------------------------------------
@@ -69,7 +78,7 @@ def connect_scope():
     except Exception: pass
     scope = pyvisa.ResourceManager('@py').open_resource(f'TCPIP0::{SCOPE_IP}::inst0::INSTR')
     scope.timeout = 10000
-    scope.write('TRIG:A:EDGE:SOU CH2'); scope.write('TRIG:A:EDGE:SLO RIS'); scope.write('TRIG:A:LEV:CH2 1.5')
+    scope.write('TRIG:A:EDGE:SOU CH2'); scope.write('TRIG:A:EDGE:SLO FALL'); scope.write('TRIG:A:LEV:CH2 1.5')
     scope.write('TRIG:A:MOD NORM')
     scope.write('DATA:SOU CH1'); scope.write('DATA:ENC RIB'); scope.write('WFMO:BYT_N 2')
     scope.write('DATA:START 1'); scope.write('DATA:STOP 100000000')
@@ -225,8 +234,8 @@ def record_map(motor, here_mm, focus_mm, focus_peak, folder, resume=False):
     over +/-LAT_SPAN around the axis, then one step away from the array. Saves after every row.
     resume=True continues from the first unsaved row. Returns the last row's depth (stage left there, on axis)."""
     ax = {'y': 1, 'z': 2}[MAP_AXIS]; S = STEP; dx = S / STEPS_PER_MM
-    n_lat = int(round(LAT_SPAN / dx)); n_rows = int(round(DEPTH_LEN / dx)) + 1
-    depths = np.arange(n_rows) * dx; laterals = np.arange(-n_lat, n_lat + 1) * dx
+    n_pos = int(round(LAT_SPAN / dx)); n_neg = int(round(LAT_NEG / dx)); n_rows = int(round(DEPTH_LEN / dx)) + 1
+    depths = np.arange(n_rows) * dx; laterals = np.arange(-n_neg, n_pos + 1) * dx
     amp_map = np.zeros((n_rows, len(laterals), N_SHOTS)); f_amp = os.path.join(folder, f'{TX}_amp_map.npy')
     if resume and os.path.exists(f_amp) and np.load(f_amp).shape == amp_map.shape:
         amp_map = np.load(f_amp)
@@ -239,10 +248,10 @@ def record_map(motor, here_mm, focus_mm, focus_peak, folder, resume=False):
         p = dict(date=datetime.datetime.now().isoformat(timespec='seconds'), scan=f'2D map depth x {MAP_AXIS}',
                  drive='Verasonics', hv_V=HV, apod=APOD, prf_Hz=PRF, f0_Hz=F0, c_m_per_s=C_WATER,
                  wavelength_mm=round(LAM_MM, 4), steps_per_mm=STEPS_PER_MM, step_mm=dx, step_over_lambda=dx / LAM_MM,
-                 depth_ref='mm from the start point (just in front of the holder)', start_mm_from_centre_face=START_MM,
-                 depth_len_mm=float(depths[-1]), lateral_span_mm=float(laterals[-1]), rows=n_rows, cols=len(laterals),
+                 depth_ref='mm from the start point', start_mm_from_centre_face=START_MM,
+                 depth_len_mm=float(depths[-1]), lateral_from_mm=float(laterals[0]), lateral_to_mm=float(laterals[-1]), rows=n_rows, cols=len(laterals),
                  shots_per_point=N_SHOTS, settle_s=SETTLE, focus_from_start_mm=focus_mm,
-                 focus_peak_MPa=focus_peak * 1e3 / SENS, water=WATER)
+                 focus_peak_MPa=(focus_peak * 1e3 / SENS if focus_peak else None), water=WATER)
         with open(os.path.join(folder, 'params.json'), 'w') as f: json.dump(p, f, indent=2, default=float)
     else:
         with open(os.path.join(folder, 'params.json')) as f: p = json.load(f)
@@ -252,41 +261,68 @@ def record_map(motor, here_mm, focus_mm, focus_peak, folder, resume=False):
     print(f'2D map depth x {MAP_AXIS}: {n_rows} rows x {len(laterals)} points, step {dx:.3f} mm, from row {i0 + 1}'
           f'  (~{(n_rows - i0) * len(laterals) * 1.2 / 3600:.1f} h)')
     t_trig = t_trigger()
+    # SERPENTINE: even rows sweep -y -> +y, odd rows +y -> -y, so there is never a big return move (the long return
+    # moves are what lost steps in the T6 vertical map). Before each row the slack is taken up in that row's sweep
+    # direction (overshoot 1 mm and come back), so every point is approached the same way within its row.
+    pre = int(round(1.0 * STEPS_PER_MM))
     go_depth(motor, here_mm, float(depths[i0]))                                         # to the first row needed
-    mv(motor, ax, -n_lat * S)                                                           # axis -> edge
+    mv(motor, ax, -n_neg * S if i0 % 2 == 0 else n_pos * S)                             # axis -> this row's start edge
     t0 = time.time()
     for i in range(i0, n_rows):
+        fwd = i % 2 == 0                                                                # True: sweep toward +y
         if i > i0: mv(motor, 0, DEPTH_SIGN * S)                                          # one row away from the array
-        for j in range(len(laterals)):
-            if j: mv(motor, ax, S)
+        d = 1 if fwd else -1
+        mv(motor, ax, -d * pre); mv(motor, ax, d * pre)                                 # take up slack, sweep direction
+        cols = range(len(laterals)) if fwd else range(len(laterals) - 1, -1, -1)
+        for c, j in enumerate(cols):
+            if c: mv(motor, ax, d * S)
             for k, (v, t) in enumerate(read_shots(N_SHOTS)): amp_map[i, j, k] = a480_of(v, t, t_trig)
-        mv(motor, ax, -2 * n_lat * S)                                                   # back to the edge
         np.save(f_amp, amp_map)
         eta = (time.time() - t0) / (i - i0 + 1) * (n_rows - i - 1) / 60
         print(f'row {i + 1}/{n_rows}: {depths[i]:.2f} mm, peak {amp_map[i].mean(axis=1).max() * 1e3:.1f} mV, ~{eta:.0f} min left')
-    mv(motor, ax, n_lat * S)                                                            # back to the axis
+    mv(motor, ax, -n_pos * S if (n_rows - 1) % 2 == 0 else n_neg * S)                   # back to the axis
     print('2D map saved in', folder)
     return float(depths[-1])
 
 
 # ------------------------------------------------ run ------------------------------------------------
 if __name__ == '__main__':
-    folder = os.path.join(TX, f'HV{HV:g}_{APOD}_2Dmap_{MAP_AXIS}'); os.makedirs(folder, exist_ok=True)
+    folder = os.path.join(TX, f'HV{HV:g}_{APOD}_2Dmap_{MAP_AXIS}' + (f'_{RUN_TAG}' if RUN_TAG else ''))
+    os.makedirs(folder, exist_ok=True)
     here = 0.0          # NORMAL RUN: the hydrophone is at the start point.
-                        # RESUME after a stop: set RESUME = True and here = the depth (mm from the start) of the
-                        #   last row it printed - it goes to the saved focus, re-centres, then carries on.
+                        # RESUME after a stop: put the needle back on the start's y/z, set RESUME = True and
+                        #   here = the depth (mm from the start) it stopped at; it carries on from the first unsaved row.
     fm = FastMotor(MOTOR_PORT)
     try:
-        if not RESUME:
-            here = go_depth(fm, here, FOCUS_GUESS)                    # 1) step back toward the expected focus
-            find_center(fm)                                           #    centre on the beam (y, z)
-            focus, peak = find_focus(fm, FOCUS_GUESS, max(FOCUS_GUESS - 5, 1), FOCUS_GUESS + 7)
-            here = focus; find_center(fm)                             #    re-centre exactly at the focus
+        if RESUME:                                                    # put the needle back on the start's y/z first,
+            with open(os.path.join(folder, 'params.json')) as f: p = json.load(f)   # here = depth where it stopped
+            focus, peak = p['focus_from_start_mm'], None
+        elif CENTRE_FIRST:
+            here = go_depth(fm, here, FOCUS_GUESS)                    # step out toward the expected focus
+            find_center(fm)                                           # centre on the beam (y, z)
+            focus, peak = find_focus(fm, FOCUS_GUESS, max(FOCUS_GUESS - 15, 1), FOCUS_GUESS + 7)
+            here = focus; find_center(fm)                             # re-centre exactly at the focus (y AND z)
+            amp_now = amp_at_point(4, t_trigger())
+            print(f'\nAT THE FOCUS: {focus:.2f} mm from the start ({START_MM + focus:.1f} mm from the centre face), '
+                  f'{amp_now * 1e3:.1f} mV = {amp_now * 1e3 / SENS:.3f} MPa')
+            scope_free_run()
+            input('Set CH1 V/div so this burst fills ~60-70 % of the screen (not clipped), then press Enter to map '
+                  'the plane through the focus... ')
         else:
-            with open(os.path.join(folder, 'params.json')) as f: p = json.load(f)
-            focus, peak = p['focus_from_start_mm'], p['focus_peak_MPa'] * SENS / 1e3
-            here = go_depth(fm, here, focus); find_center(fm)         # back onto the axis at the saved focus
+            focus, peak = None, None                                  # map from right here (after PRE_BACK_MM)
+            if PRE_BACK_MM > 0:                                       # x only, toward the array; arrive moving AWAY
+                b = int(round(PRE_BACK_MM * STEPS_PER_MM)); pre = int(round(1.0 * STEPS_PER_MM))
+                print(f'moving {PRE_BACK_MM} mm toward the array (x only) to the map start...')
+                mv(fm, 0, -DEPTH_SIGN * (b + pre)); mv(fm, 0, DEPTH_SIGN * pre)
         end = record_map(fm, here, focus, peak, folder, resume=RESUME)   # 2) back to the start, map away from it
         print(f'done - stage at {end:.2f} mm from the start, on axis')
+        if focus is not None:                                         # DRIFT CHECK: back to the focus, where y was
+            go_depth(fm, end, focus)                                  #   centred before the map; re-find the beam in y
+            c = centre_line(fm, 1, span=3, step_mm=0.25)
+            print(f'DRIFT CHECK: beam centre is {c:+.2f} mm from where y thinks the axis is '
+                  + ('(fine)' if abs(c) < 0.5 else '<-- the y motor lost steps during the map'))
     finally:
         fm.close(); scope_free_run()
+
+
+#2.09 22.08

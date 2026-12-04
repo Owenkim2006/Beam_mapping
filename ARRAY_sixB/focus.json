@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-04T16:02:21",
+  "hv_V": 11.4,
+  "apod": "111111",
+  "start_guess_mm_from_centre_face": 32.0,
+  "focus_x_from_start_mm": -2.16,
+  "focus_y_from_start_mm": 3.175,
+  "focus_z_from_start_mm": -0.562,
+  "focus_mm_from_centre_face": 29.84,
+  "focus_mV": 57.29,
+  "focus_MPa": 0.3388,
+  "water": "22.58 C, 2.63 mg/L O2"
+}

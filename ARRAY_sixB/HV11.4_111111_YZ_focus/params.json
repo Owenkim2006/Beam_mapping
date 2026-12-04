@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-04T16:03:50",
+  "scan": "y-z cross-section at the focus",
+  "hv_V": 11.4,
+  "apod": "111111",
+  "focus_mm_from_centre_face": 34.1,
+  "step_mm": 0.3865979381443299,
+  "span_mm": 8.0,
+  "points": 43,
+  "shots_per_point": 2,
+  "settle_s": 0.3,
+  "water": "22.58 C, 2.63 mg/L O2"
+}

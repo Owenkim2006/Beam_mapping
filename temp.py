@@ -1,126 +1,68 @@
 r"""
-hydro_sweep_plots.py - lab-meeting plots for the hydrophone power sweeps (all transducers)
-Folder layout (as saved by record()):  T6\1Vpp\*.npy, T6\1.5Vpp\*.npy, ...   (each .npy = [t; v])
-Run from the folder that contains the transducer folders:
-    python hydro_sweep_plots.py
-Makes hydro_plots\ :
-    pressure_vs_drive.png      - peak pressure (MPa) vs generator Vpp, all transducers
-    linearity.png              - MPa per Vpp vs drive (flat = linear)
-    mpa_per_vpp_bar.png        - MPa/Vpp at 1 Vpp, one bar per transducer (depth labelled)
-    waveforms_3Vpp.png         - averaged hydrophone waveform at 3 Vpp for each transducer
-    hydro_summary.csv          - the numbers behind the plots
+plot_array_yz.py - bare plots of the y-z cross-section at the focus saved by array_yz.py:
+  y-z pressure map | y profile through the peak | z profile through the peak
+Run:  python plot_array_yz.py                                   (default folder below)
+      python plot_array_yz.py ARRAY_sixB\HV11.4_111111_YZ_focus
+Prints the peak, the -6 dB widths in y and z, and the strongest sidelobe (largest value outside the main lobe).
+Saves array_YZ.png in the folder.
 """
-import os, re, glob
-import numpy as np, pandas as pd
-import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
+import sys, os, json
+import numpy as np
+import matplotlib.pyplot as plt
 
-# ---- which folders to include (folder name -> label on the plots) ----
-SWEEPS = {'T1': 'T1', 'T2': 'T2', 'T4': 'T4', 'T5': 'T5', 'T6': 'T6', 'T8': 'T8', 'T9': 'T9', 'T10': 'T10'}
-SENS   = 169.1          # hydrophone sensitivity (mV/MPa)
-F0     = 480e3          # drive frequency (Hz)
-T_TRIG = 200e-6         # trigger position on the scope time axis (s)
-C      = 1487           # speed of sound (m/s)
-OUT    = 'hydro_plots'
-os.makedirs(OUT, exist_ok=True)
+folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join('ARRAY_sixB', 'HV11.4_111111_YZ_focus')
+SENS  = 169.1                                   # hydrophone sensitivity (mV/MPa)
+P_MAX = None                                    # colour / y-axis limit (MPa); None = rounded up to the next 0.1 MPa
+CMAP, COL = 'viridis', 'tab:blue'
 
+P = json.load(open(os.path.join(folder, 'params.json')))
+amp = np.load(os.path.join(folder, 'yz_amp_map.npy'))                       # [z, y, shot] V
+y = np.load(os.path.join(folder, 'yz_y.npy')); z = np.load(os.path.join(folder, 'yz_z.npy'))
+done = amp.reshape(len(z), -1).any(axis=1); amp, z = amp[done], z[done]      # partial map: recorded rows only
 
-def envelope(v, t, cycles=2):                     # 480 kHz amplitude vs time (lock-in)
-    k = max(int(round(cycles / (F0 * (t[1] - t[0])))), 1)
-    return 2 * np.abs(np.convolve((v - np.median(v)) * np.exp(-2j * np.pi * F0 * t), np.ones(k) / k, 'same'))
-
-
-def level_stats(folder):
-    """A480 (mean, sd over shots) in V, averaged waveform, burst start (s) for one Vpp folder."""
-    W = [np.load(f) for f in sorted(glob.glob(os.path.join(folder, '*.npy')))]
-    if not W: return None
-    t = W[0][0]; V = np.array([w[1] for w in W if w.shape == W[0].shape])
-    env = envelope(V.mean(axis=0), t); pk = env.max()
-    on = np.where(env > 0.5 * pk)[0]
-    g = (t >= t[on[0]] + 10 / F0) & (t <= t[on[-1]] - 5 / F0)          # steady part of the burst
-    if g.sum() < 10: g = (t >= t[on[0]]) & (t <= t[on[-1]])
-    amps = np.array([envelope(v, t)[g].mean() for v in V])
-    after = t > T_TRIG + 1e-6
-    t0 = t[after][np.argmax(env[after] > 0.5 * env[after].max())]     # burst start (50 % of peak, same as analyse_sweep)
-    return amps.mean(), amps.std(), t, V.mean(axis=0), t0
+raw = amp * 1e3 / SENS                                                       # MPa
+lo, hi = raw.min(axis=2), raw.max(axis=2)
+bad = hi > 1.3 * lo + 0.02                                                   # the 2 shots disagree -> keep the smaller
+p = np.where(bad, lo, raw.mean(axis=2))
+pp = np.pad(p, 1, mode='edge')
+med = np.median(np.stack([pp[i:i + p.shape[0], j:j + p.shape[1]] for i in range(3) for j in range(3)]), axis=0)
+spike = p > 2 * med + 0.05; p = np.where(spike, med, p)                      # isolated single-point glitches
 
 
-rows, waves = [], {}
-for folder, label in SWEEPS.items():
-    for d in glob.glob(os.path.join(folder, '*Vpp')):
-        m = re.search(r'([\d.]+)Vpp$', d)
-        if not m: continue
-        s = level_stats(d)
-        if s is None: continue
-        vpp = float(m.group(1)); a, sd, t, vavg, t0 = s
-        rows.append(dict(tx=label, vpp=vpp, A_mV=a * 1e3, sd_mV=sd * 1e3,
-                         P_MPa=a * 1e3 / SENS, P_sd=sd * 1e3 / SENS,
-                         depth_mm=(t0 - T_TRIG - 0.45e-6) * C * 1e3))
-        if vpp == 3: waves[label] = (t, vavg)
-D = pd.DataFrame(rows).sort_values(['tx', 'vpp'])
-order = [l for l in SWEEPS.values() if l in set(D.tx)]
-COLOR   = 'tab:blue'                                                # one colour for everything
-MARKERS = dict(zip(order, ['o', 's', '^', 'D', 'v', 'P', 'X', '<', '>', '*']))   # transducers told apart by marker + end label
+def width(x, q):
+    q = q / q.max(); i = int(q.argmax()); l = r = i
+    while l > 0 and q[l] >= 0.5: l -= 1
+    while r < len(q) - 1 and q[r] >= 0.5: r += 1
+    xl = np.interp(0.5, [q[l], q[l + 1]], [x[l], x[l + 1]]) if q[l] < 0.5 else np.nan
+    xr = np.interp(0.5, [q[r], q[r - 1]], [x[r], x[r - 1]]) if q[r] < 0.5 else np.nan
+    return xl, xr
 
-# ---- summary table ----
-S = []
-for tx in order:
-    g = D[D.tx == tx]
-    slope = (g.vpp * g.P_MPa).sum() / (g.vpp ** 2).sum()               # fit through zero
-    p1 = g[g.vpp == g.vpp.min()]
-    S.append(dict(Transducer=tx, depth_mm=round(g.depth_mm.median(), 1),
-                  MPa_per_Vpp_at_1V=round(float(p1.P_MPa.iloc[0] / p1.vpp.iloc[0]), 3),
-                  MPa_per_Vpp_fit=round(slope, 3),
-                  P_at_max_MPa=round(float(g.P_MPa.iloc[-1]), 3), max_Vpp=g.vpp.max(),
-                  linearity_pct=round(100 * ((g.P_MPa.iloc[-1] / g.vpp.iloc[-1]) / (g.P_MPa.iloc[0] / g.vpp.iloc[0]) - 1), 1),
-                  shot_sd_pct=round(100 * (g.sd_mV / g.A_mV).max(), 1)))
-S = pd.DataFrame(S)
-S.to_csv(os.path.join(OUT, 'hydro_summary.csv'), index=False)
-D.round(4).to_csv(os.path.join(OUT, 'hydro_all_levels.csv'), index=False)
-print(S.to_string(index=False))
 
-# ---- 1) pressure vs drive ----
-fig, ax = plt.subplots(figsize=(7, 4.5))
-for tx in order:
-    g = D[D.tx == tx]
-    ax.errorbar(g.vpp, g.P_MPa, yerr=g.P_sd, marker=MARKERS[tx], ms=4, capsize=2, color=COLOR, lw=1, label=tx)
-    ax.annotate(tx, (g.vpp.iloc[-1], g.P_MPa.iloc[-1]), xytext=(4, 0), textcoords='offset points', va='center', fontsize=8, color=COLOR)
-ax.set_xlabel('generator drive (Vpp)'); ax.set_ylabel('peak pressure amplitude (MPa)')
-ax.set_xlim(0, 5.6); ax.set_ylim(0, None); ax.grid(alpha=.3); ax.legend(ncol=2, fontsize=9)
-ax.set_title('Hydrophone power sweep (on-axis, ~16-20 mm)')
-plt.tight_layout(); plt.savefig(os.path.join(OUT, 'pressure_vs_drive.png'), dpi=150); plt.close()
+iz, iy = np.unravel_index(np.argmax(p), p.shape)
+yl, yr = width(y, p[iz]); zl, zr = width(z, p[:, iy])
+W = np.nanmean([yr - yl, zr - zl])
+Y, Z = np.meshgrid(y, z); r = np.hypot(Y - y[iy], Z - z[iz])
+outside = r > 0.9 * W                                                        # main lobe is < ~11 % beyond 0.9 x FWHM
+k = np.unravel_index(np.argmax(np.where(outside, p, 0)), p.shape)
+pmax = P_MAX or np.ceil(p.max() / 0.1) * 0.1
 
-# ---- 2) linearity ----
-fig, ax = plt.subplots(figsize=(7, 4.5))
-for tx in order:
-    g = D[D.tx == tx]
-    ax.plot(g.vpp, g.P_MPa / g.vpp, marker=MARKERS[tx], ms=4, lw=1, color=COLOR, label=tx)
-    ax.annotate(tx, (g.vpp.iloc[-1], (g.P_MPa / g.vpp).iloc[-1]), xytext=(4, 0), textcoords='offset points', va='center', fontsize=8, color=COLOR)
-ax.set_xlabel('generator drive (Vpp)'); ax.set_ylabel('pressure per volt (MPa/Vpp)')
-ax.set_xlim(0.8, 5.5); ax.set_ylim(0, None); ax.grid(alpha=.3); ax.legend(ncol=2, fontsize=9)
-ax.set_title('Linearity (flat line = pressure proportional to drive)')
-plt.tight_layout(); plt.savefig(os.path.join(OUT, 'linearity.png'), dpi=150); plt.close()
+print(f'{folder}  (HV {P.get("hv_V")} V, {len(z)} x {len(y)} points'
+      + (f', {len(done) - done.sum()} rows not recorded' if not done.all() else '') + ')')
+print(f'  glitches removed: {bad.sum()} shot disagreements, {spike.sum()} isolated spikes')
+print(f'  peak {p.max():.3f} MPa at y {y[iy]:+.2f}, z {z[iz]:+.2f} mm')
+print(f'  -6 dB width: y {yr - yl:.2f} mm, z {zr - zl:.2f} mm')
+print(f'  strongest sidelobe: {p[k] / p.max() * 100:.0f} % of the peak ({p[k]:.3f} MPa) at '
+      f'y {y[k[1]]:+.2f}, z {z[k[0]]:+.2f} mm ({r[k]:.1f} mm from the peak)')
 
-# ---- 3) bar chart MPa/Vpp ----
-fig, ax = plt.subplots(figsize=(7, 4))
-b = ax.bar(S.Transducer, S.MPa_per_Vpp_at_1V, color=COLOR)
-for rect, v, dmm in zip(b, S.MPa_per_Vpp_at_1V, S.depth_mm):
-    ax.text(rect.get_x() + rect.get_width() / 2, v + 0.004, f'{v:.3f}\n({dmm:.0f} mm)', ha='center', fontsize=8)
-ax.set_ylabel('MPa per Vpp (at 1 Vpp)'); ax.set_ylim(0, S.MPa_per_Vpp_at_1V.max() * 1.3); ax.grid(axis='y', alpha=.3)
-ax.set_title('On-axis output per transducer (depth from time of flight)')
-plt.tight_layout(); plt.savefig(os.path.join(OUT, 'mpa_per_vpp_bar.png'), dpi=150); plt.close()
-
-# ---- 4) averaged waveforms at 3 Vpp ----
-if waves:
-    n = len(waves); ncol = 4; nrow = int(np.ceil(n / ncol))
-    fig, axs = plt.subplots(nrow, ncol, figsize=(14, 2.8 * nrow), sharex=True, sharey=True, squeeze=False)
-    for a, tx in zip(axs.flat, [t for t in order if t in waves]):
-        t, v = waves[tx]
-        a.plot((t - T_TRIG) * 1e6, (v - np.median(v)) * 1e3 / SENS, lw=0.6, color=COLOR)
-        a.set_title(f'{tx} @ 3 Vpp', fontsize=10); a.grid(alpha=.3)
-    for a in axs.flat[n:]: a.axis('off')
-    for a in axs[-1]: a.set_xlabel('time after trigger (us)')
-    for a in axs[:, 0]: a.set_ylabel('pressure (MPa)')
-    axs[0][0].set_xlim(0, 110)
-    plt.tight_layout(); plt.savefig(os.path.join(OUT, 'waveforms_3Vpp.png'), dpi=150); plt.close()
-
-print('\nplots saved in', OUT)
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.6), gridspec_kw={'width_ratios': [1.3, 1, 1]})
+im = ax[0].imshow(p, origin='lower', extent=[y[0], y[-1], z[0], z[-1]], aspect='equal', cmap=CMAP,
+                  vmin=0, vmax=pmax, interpolation='bilinear')
+plt.colorbar(im, ax=ax[0], label='pressure amplitude (MPa)', fraction=0.046)
+ax[0].set_xlabel('y (mm)'); ax[0].set_ylabel('z (mm)')
+ax[0].set_title(f'six_B cross-section at the focus, HV {P.get("hv_V")} V')
+ax[1].plot(y, p[iz], color=COL, lw=1.2); ax[1].set_xlabel('y (mm)'); ax[1].set_title(f'y profile (z {z[iz]:+.1f} mm)')
+ax[2].plot(z, p[:, iy], color=COL, lw=1.2); ax[2].set_xlabel('z (mm)'); ax[2].set_title(f'z profile (y {y[iy]:+.1f} mm)')
+for q in ax[1:]: q.set_ylim(0, pmax); q.set_ylabel('pressure amplitude (MPa)'); q.grid(alpha=.3)
+plt.tight_layout()
+out = os.path.join(folder, 'array_YZ.png'); plt.savefig(out, dpi=200); print('saved', out)
+plt.show()
