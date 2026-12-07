@@ -10,7 +10,7 @@ import sys, os, json
 import numpy as np
 import matplotlib.pyplot as plt
 
-folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join('ARRAY_sixB', 'HV11.4_111111_YZ_focus')
+folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join('ARRAY_sixB', 'HV15.7_111111_YZ_focus')
 SENS  = 169.1                                   # hydrophone sensitivity (mV/MPa)
 P_MAX = None                                    # colour / y-axis limit (MPa); None = rounded up to the next 0.1 MPa
 CMAP, COL = 'viridis', 'tab:blue'

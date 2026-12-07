@@ -32,25 +32,25 @@ except Exception:
     pass
 # ------------------------------------------------ settings ------------------------------------------------
 TX           = 'ARRAY_sixB'                     # top folder for all array data
-HV           = 11.4                              # Verasonics high voltage (V) - same as the VSX slider
+HV           = 15.7                              # Verasonics high voltage (V) - same as the VSX slider
 APOD         = '111111'                         # pattern loaded in VSX (1 = element on)
 PRF          = 5                                # bursts per second actually reached (returnToMatlab each burst -> ~5 Hz)
 WATER        = '22.58 C, 2.63 mg/L O2'            # temperature / O2 - update each session
 
-START_MM     = 14.1                             # MEASURE: distance of the start point (needle now) from the CENTRE element
+START_MM     = START_MM    = 25.0#<measured focus distance from the centre face> - 10 #UPDATE                             # MEASURE: distance of the start point (needle now) from the CENTRE element
                                                 #   face (mm). Sets the focus guess and the plot's depth axis.
 FOCUS_MM     = 32.0                             # six_B design focus, mm from the centre element face
 FOCUS_GUESS  = FOCUS_MM - START_MM               # mm from the start to the expected focus (search -15 / +7 around it,
                                                 #   never closer than 1 mm from the start)
-DEPTH_LEN    = 35.0                             # map length, from the start, away from the array (mm)
-LAT_SPAN     = 20.0                             # map extent on the +y side of the beam axis (mm): ring reaches ~31 mm
-LAT_NEG      = 20.0                             # map extent on the -y side (mm). Set smaller if the stage runs out of travel
+DEPTH_LEN    = 20.0                             # map length, from the start, away from the array (mm)
+LAT_SPAN     = 12.0                             # map extent on the +y side of the beam axis (mm): ring reaches ~31 mm
+LAT_NEG      = 12.0                             # map extent on the -y side (mm). Set smaller if the stage runs out of travel
                                                 #   on -y (measured free travel from the axis minus ~3 mm margin)
 MAP_AXIS     = 'y'                              # 'y' = horizontal map, 'z' = vertical map
 N_SHOTS      = 2                                # bursts averaged per point
 CENTRE_FIRST = False                             # True = find the focus first (centre y/z, search depth, re-centre), then map
                                                 #   the plane THROUGH the focus. False = map from right here.
-PRE_BACK_MM  = 20.0                              # with CENTRE_FIRST = False: first move this far TOWARD the array, x only
+PRE_BACK_MM  = 10.0                              # with CENTRE_FIRST = False: first move this far TOWARD the array, x only
                                                 #   (y, z untouched), and start the map there. Use it after find_array_focus.py
                                                 #   has parked the needle on the focus. 0 = no move.
 RUN_TAG      = 'fine'                           # added to the folder name so earlier maps are never overwritten
