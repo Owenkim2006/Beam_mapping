@@ -1,0 +1,47 @@
+Name: WatModelH2O
+Dest: water_tests
+Bone: y
+Type: OWENSIXB
+Numel: 6
+ROC/D: 0.9697
+di/do: 0.0
+Temp:
+- 37.0
+Focus 1:
+  t_pos:
+  - 34.9625
+  - 20.9775
+  - 34.9625
+  f_pos:
+  - 34.9625
+  - 52.8633
+  - 34.9625
+  steer:
+  - 0.0
+  - 0.0
+  - 0.0
+  f: 480000.0
+  Power: 100
+  Simple:
+    Active: 0
+    th: null
+    tc: null
+  Hyper:
+    Active: 0
+    t: null
+    T: null
+    Tiss: null
+  PRF: 1.0
+  PD: 1000.0
+  ElOff: []
+  PhsOptim: 0
+  Nodes:
+  - - 34.9625
+    - 52.8633
+    - 34.9625
+    - 1
+    - 0
+  rot: 0
+  Amp: 117008.8
+  Press: 798000.0
+ResName: null
